@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GazeCursor</string>
+    <string name="start_camera">Start Camera</string>
+    <string name="stop_camera">Stop Camera</string>
+    <string name="grant_permission">Grant Permission</string>
+    <string name="open_settings">Open Settings</string>
+    <string name="preview_off">Camera is off</string>
+    <string name="status_idle">Tap Start Camera to begin.</string>
+    <string name="status_running">Front camera is running.</string>
+    <string name="status_stopped">Camera stopped.</string>
+    <string name="status_permission_needed">Camera permission is required to show the preview.</string>
+    <string name="status_permission_denied">Camera permission was denied. You can grant it again to continue.</string>
+    <string name="status_permission_blocked">Camera permission is blocked. Enable it in app settings to continue.</string>
+    <string name="status_no_front_camera">This device has no front-facing camera.</string>
+    <string name="status_camera_error">Could not start the camera: %1$s</string>
+</resources>
