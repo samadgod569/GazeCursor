@@ -3,11 +3,12 @@ name: Build Debug APK
 on:
   push:
     branches: [main, master]
+  pull_request:
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -20,14 +21,18 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
+
+      - name: Download official MediaPipe Face Landmarker model
+        run: ./scripts/download_model.sh
+
+      - name: Unit tests (calibration regression math)
+        run: ./gradlew testDebugUnitTest --stacktrace
 
       - name: Build debug APK
         run: ./gradlew assembleDebug --stacktrace
@@ -38,4 +43,3 @@ jobs:
           name: GazeCursor-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          

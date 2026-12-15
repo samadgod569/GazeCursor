@@ -3,9 +3,7 @@
 
     <uses-permission android:name="android.permission.CAMERA" />
 
-    <!-- Not required so the app can install on devices without a front camera
-         and show a friendly message instead. -->
-    <uses-feature android:name="android.hardware.camera" android:required="false" />
+        <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.front" android:required="false" />
 
     <application

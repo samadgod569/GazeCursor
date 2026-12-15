@@ -11,8 +11,8 @@ android {
         applicationId = "com.crafters.gazecursor"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
     }
 
     buildTypes {
@@ -37,7 +37,32 @@ android {
     buildFeatures {
         viewBinding = true
     }
+
+    androidResources {
+        noCompress += listOf("task", "tflite")
+    }
 }
+
+val faceLandmarkerUrl =
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+val faceLandmarkerFile = layout.projectDirectory.file("src/main/assets/face_landmarker.task").asFile
+
+val downloadFaceLandmarkerModel by tasks.registering {
+    description = "Downloads the official MediaPipe face_landmarker.task into assets if missing."
+    outputs.file(faceLandmarkerFile)
+    onlyIf { !faceLandmarkerFile.exists() }
+    doLast {
+        faceLandmarkerFile.parentFile.mkdirs()
+        java.net.URI(faceLandmarkerUrl).toURL().openStream().use { input ->
+            faceLandmarkerFile.outputStream().use { input.copyTo(it) }
+        }
+        check(faceLandmarkerFile.length() > 1_000_000) {
+            faceLandmarkerFile.delete()
+            "Downloaded model is too small; download failed. Fetch $faceLandmarkerUrl manually."
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(downloadFaceLandmarkerModel) }
 
 dependencies {
     val cameraxVersion = "1.4.1"
@@ -51,4 +76,8 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
     implementation("androidx.camera:camera-view:$cameraxVersion")
+
+    implementation("com.google.mediapipe:tasks-vision:0.10.21")
+
+    testImplementation("junit:junit:4.13.2")
 }

@@ -1,36 +1,80 @@
 package com.crafters.gazecursor
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
+import android.util.Size
 import android.view.View
+import android.view.ViewGroup
+import android.widget.SeekBar
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.updateLayoutParams
+import androidx.core.view.updatePadding
 import com.crafters.gazecursor.databinding.ActivityMainBinding
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, CalibrationManager.Listener {
+
+    companion object {
+        private const val PREFS = "gazecursor"
+        private const val PREF_SENSITIVITY = "sensitivity_progress"
+        private const val LOST_GRACE_MS = 250L
+        private const val DEBUG_INTERVAL_MS = 100L
+    }
 
     private lateinit var binding: ActivityMainBinding
-    private var cameraProvider: ProcessCameraProvider? = null
+    private lateinit var prefs: SharedPreferences
+    private lateinit var calibration: CalibrationManager
 
-    /** True when the user wants the camera running (survives pause/resume). */
-    private var cameraRequested = false
-    private var permissionRequestedOnce = false
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var imageAnalysis: ImageAnalysis? = null
+    private var engine: EyeTrackingEngine? = null
+
+    private var trackingRequested = false
+    private var engineReady = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val latestFrame = AtomicReference<TrackingFrame?>(null)
+    private val framePosted = AtomicBoolean(false)
+    private val frameRunnable = Runnable {
+        framePosted.set(false)
+        val f = latestFrame.getAndSet(null)
+        if (f != null && engine != null) handleFrame(f)
+    }
+
+    private var lostSinceMs = 0L
+    private var faceLostShown = false
+    private var lastDebugMs = 0L
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) {
                 showPermissionButton(false)
-                startCamera()
+                startTracking()
             } else {
-                cameraRequested = false
+                trackingRequested = false
                 val blocked = !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
                 if (blocked) {
                     setStatus(getString(R.string.status_permission_blocked), isError = true)
@@ -45,68 +89,146 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        calibration = CalibrationManager(prefs)
+        calibration.listener = this
+
+        applyInsets()
+        setupSensitivity()
+
         binding.startButton.setOnClickListener { onStartClicked() }
         binding.stopButton.setOnClickListener { onStopClicked() }
+        binding.calibrateButton.setOnClickListener { onCalibrateClicked() }
+        binding.cancelCalibrationButton.setOnClickListener {
+            calibration.cancel()
+            endCalibrationUi()
+            refreshStatus()
+        }
 
         if (!hasFrontCameraFeature()) {
             setStatus(getString(R.string.status_no_front_camera), isError = true)
             binding.startButton.isEnabled = false
-            binding.stopButton.isEnabled = false
         }
     }
 
     override fun onStart() {
         super.onStart()
-        // Resume the camera if the user had it running before the app was paused.
-        if (cameraRequested && hasCameraPermission() && hasFrontCameraFeature()) {
-            startCamera()
-        }
+        if (trackingRequested && hasCameraPermission() && hasFrontCameraFeature()) startTracking()
     }
 
     override fun onStop() {
-        // Release the camera whenever the app is no longer visible.
-        releaseCamera()
+
+        releaseTracking()
         super.onStop()
     }
 
     override fun onDestroy() {
-        releaseCamera()
+        releaseTracking()
+        mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
-    // ---- Button handlers ----
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (calibration.isActive) {
+            calibration.cancel()
+            endCalibrationUi()
+            refreshStatus()
+        } else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
+        }
+    }
+
+    private fun applyInsets() {
+        val basePad = binding.bottomPanel.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            binding.bottomPanel.updatePadding(bottom = basePad + bars.bottom)
+            binding.debugText.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+                topMargin = bars.top + dp(8)
+            }
+            binding.cancelCalibrationButton.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+                topMargin = bars.top + dp(8)
+            }
+            insets
+        }
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun setupSensitivity() {
+        val saved = prefs.getInt(PREF_SENSITIVITY, 50)
+        binding.sensitivitySeek.progress = saved
+        binding.cursorView.sensitivity = 0.5f + saved / 100f
+        binding.sensitivitySeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
+                binding.cursorView.sensitivity = 0.5f + progress / 100f
+                binding.sensitivityLabel.text =
+                    String.format(Locale.US, "%s %.1f×", getString(R.string.sensitivity_label), 0.5f + progress / 100f)
+            }
+
+            override fun onStartTrackingTouch(sb: SeekBar) {}
+            override fun onStopTrackingTouch(sb: SeekBar) {
+                prefs.edit().putInt(PREF_SENSITIVITY, sb.progress).apply()
+            }
+        })
+        binding.sensitivityLabel.text =
+            String.format(Locale.US, "%s %.1f×", getString(R.string.sensitivity_label), 0.5f + saved / 100f)
+    }
 
     private fun onStartClicked() {
         if (!hasFrontCameraFeature()) {
             setStatus(getString(R.string.status_no_front_camera), isError = true)
             return
         }
-        cameraRequested = true
+        trackingRequested = true
         if (hasCameraPermission()) {
             showPermissionButton(false)
-            startCamera()
+            startTracking()
         } else {
             requestCameraPermission()
         }
     }
 
     private fun onStopClicked() {
-        cameraRequested = false
-        releaseCamera()
+        trackingRequested = false
+        releaseTracking()
         setStatus(getString(R.string.status_stopped))
     }
 
-    // ---- Permission ----
+    private fun onCalibrateClicked() {
+        if (engine == null) {
+            setStatus(getString(R.string.status_need_tracking), isError = true)
+            return
+        }
+        val cv = binding.cursorView
+        binding.cursorView.hideCursor()
+        binding.cursorView.trackingLost = false
+        faceLostShown = false
+        binding.bottomPanel.visibility = View.INVISIBLE
+        binding.calibrationView.visibility = View.VISIBLE
+        binding.cancelCalibrationButton.visibility = View.VISIBLE
+        calibration.start(cv.width, cv.height, SystemClock.uptimeMillis())
+    }
+
+    private fun endCalibrationUi() {
+        binding.calibrationView.visibility = View.GONE
+        binding.cancelCalibrationButton.visibility = View.GONE
+        binding.bottomPanel.visibility = View.VISIBLE
+        binding.calibrationProgress.progress = 0
+        binding.calibrationLabel.text = getString(R.string.calibration_progress_idle)
+    }
 
     private fun hasCameraPermission() =
         ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
 
     private fun requestCameraPermission() {
-        permissionRequestedOnce = true
         setStatus(getString(R.string.status_permission_needed))
         permissionLauncher.launch(Manifest.permission.CAMERA)
     }
@@ -127,66 +249,222 @@ class MainActivity : AppCompatActivity() {
         } else {
             button.text = getString(R.string.grant_permission)
             button.setOnClickListener {
-                cameraRequested = true
+                trackingRequested = true
                 requestCameraPermission()
             }
         }
     }
 
-    // ---- Camera ----
-
     private fun hasFrontCameraFeature() =
         packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_FRONT)
 
-    private fun startCamera() {
+    private fun startTracking() {
+        if (engine != null) return
+        val e = EyeTrackingEngine(applicationContext, this)
+        engine = e
+        engineReady = false
+        setStatus(getString(R.string.status_loading))
+        e.start()
+        bindCamera(e)
+    }
+
+    private fun bindCamera(e: EyeTrackingEngine) {
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
+            if (engine !== e) return@addListener
             try {
                 val provider = future.get()
                 cameraProvider = provider
 
                 if (!provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)) {
-                    cameraRequested = false
-                    setStatus(getString(R.string.status_no_front_camera), isError = true)
-                    updateButtons(running = false)
+                    failTracking(getString(R.string.status_no_front_camera))
                     return@addListener
                 }
 
-                val preview = Preview.Builder().build().also {
-                    it.setSurfaceProvider(binding.previewView.surfaceProvider)
-                }
+                val previewSelector = ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                    .build()
+                val preview = Preview.Builder()
+                    .setResolutionSelector(previewSelector)
+                    .build()
+                    .also { it.setSurfaceProvider(binding.previewView.surfaceProvider) }
+
+                val analysisSelector = ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            Size(640, 480),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                        )
+                    )
+                    .build()
+                val analysis = ImageAnalysis.Builder()
+                    .setResolutionSelector(analysisSelector)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .build()
+                    .also { it.setAnalyzer(e.analysisExecutor, e.analyzer) }
+                imageAnalysis = analysis
 
                 provider.unbindAll()
-                provider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, preview)
+                provider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, preview, analysis)
 
                 binding.previewView.visibility = View.VISIBLE
                 binding.placeholderText.visibility = View.GONE
-                setStatus(getString(R.string.status_running))
+                binding.root.keepScreenOn = true
                 updateButtons(running = true)
-            } catch (e: Exception) {
-                cameraRequested = false
-                releaseCamera()
-                setStatus(
-                    getString(R.string.status_camera_error, e.localizedMessage ?: e.javaClass.simpleName),
-                    isError = true
+            } catch (ex: Exception) {
+                failTracking(
+                    getString(R.string.status_camera_error, ex.localizedMessage ?: ex.javaClass.simpleName)
                 )
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun releaseCamera() {
+    private fun failTracking(message: String) {
+        trackingRequested = false
+        releaseTracking()
+        setStatus(message, isError = true)
+    }
+
+    private fun releaseTracking() {
+        calibration.cancel()
+        endCalibrationUi()
+        imageAnalysis?.clearAnalyzer()
+        imageAnalysis = null
         cameraProvider?.unbindAll()
+        engine?.stop()
+        engine = null
+        engineReady = false
+        latestFrame.set(null)
+        mainHandler.removeCallbacks(frameRunnable)
+        framePosted.set(false)
+
         binding.previewView.visibility = View.INVISIBLE
         binding.placeholderText.visibility = View.VISIBLE
+        binding.trackingOverlay.clear()
+        binding.cursorView.hideCursor()
+        binding.cursorView.trackingLost = false
+        binding.debugText.text = getString(R.string.debug_idle)
+        binding.root.keepScreenOn = false
+        faceLostShown = false
+        lostSinceMs = 0L
         updateButtons(running = false)
     }
 
-    // ---- UI helpers ----
+    override fun onEngineReady() {
+        mainHandler.post {
+            if (engine == null) return@post
+            engineReady = true
+            refreshStatus()
+        }
+    }
+
+    override fun onEngineError(message: String) {
+        mainHandler.post {
+            if (engine == null) return@post
+            failTracking(getString(R.string.status_engine_error, message))
+        }
+    }
+
+    override fun onFrame(frame: TrackingFrame) {
+        latestFrame.set(frame)
+        if (framePosted.compareAndSet(false, true)) mainHandler.post(frameRunnable)
+    }
+
+    private fun handleFrame(frame: TrackingFrame) {
+        val now = SystemClock.uptimeMillis()
+        binding.trackingOverlay.update(frame)
+        val usable = frame.features?.takeIf { it.usable }
+        updateDebug(frame, now)
+
+        if (calibration.isActive) {
+            calibration.onFrame(usable, frame.faceFound, now)
+            return
+        }
+
+        if (frame.faceFound) {
+            lostSinceMs = 0L
+            if (faceLostShown) {
+                faceLostShown = false
+                binding.cursorView.trackingLost = false
+                refreshStatus()
+            }
+        } else {
+            if (lostSinceMs == 0L) lostSinceMs = now
+            if (!faceLostShown && now - lostSinceMs > LOST_GRACE_MS) {
+                faceLostShown = true
+                binding.cursorView.trackingLost = true
+                refreshStatus()
+            }
+        }
+
+        val mapper = calibration.mapper
+        if (mapper == null) {
+            binding.cursorView.hideCursor()
+            return
+        }
+
+        if (usable != null) {
+            val p = mapper.predict(usable)
+            binding.cursorView.updateGaze(p[0], p[1], now)
+        }
+    }
+
+    private fun updateDebug(frame: TrackingFrame, now: Long) {
+        if (now - lastDebugMs < DEBUG_INTERVAL_MS) return
+        lastDebugMs = now
+        val f = frame.features
+        val sb = StringBuilder()
+        sb.append(String.format(Locale.US, "FPS %.1f  lat %d ms\n", frame.fps, frame.latencyMs))
+        sb.append("Face: ").append(if (frame.faceFound) "yes" else "NO").append('\n')
+        if (f != null) {
+            sb.append(String.format(Locale.US, "u %+.3f  v %+.3f  r %.2f\n", f.u, f.v, f.r))
+            sb.append(String.format(Locale.US, "yaw %+.3f pitch %+.3f\n", f.yaw, f.pitch))
+            sb.append(String.format(Locale.US, "open %.2f  size %.2f\n", f.openness, f.faceSize))
+            sb.append(if (f.usable) "sample: OK" else "sample: ${f.reason}")
+        } else {
+            sb.append("features: none")
+        }
+        binding.debugText.text = sb.toString()
+    }
+
+    override fun onTarget(index: Int, total: Int, nx: Float, ny: Float) {
+        binding.calibrationView.setTarget(nx, ny, "${index + 1} / $total")
+        binding.calibrationLabel.text = getString(R.string.calibration_progress, index + 1, total)
+    }
+
+    override fun onProgress(overall: Float, pointProgress: Float, settling: Boolean, hint: String?) {
+        binding.calibrationView.setState(pointProgress, settling, hint)
+        binding.calibrationProgress.progress = (overall * 100).toInt()
+    }
+
+    override fun onFinished(success: Boolean, message: String) {
+        endCalibrationUi()
+        setStatus(message, isError = !success)
+    }
+
+    private fun refreshStatus() {
+        if (engine == null) return
+        when {
+            faceLostShown -> setStatus(getString(R.string.status_face_lost), isError = true)
+            !engineReady -> setStatus(getString(R.string.status_loading))
+            calibration.mapper == null -> setStatus(getString(R.string.status_tracking_uncalibrated))
+            else -> {
+                val err = calibration.lastErrorPx
+                setStatus(
+                    if (err != null) getString(R.string.status_tracking_calibrated, err.toInt())
+                    else getString(R.string.status_tracking_calibrated_unknown)
+                )
+            }
+        }
+    }
 
     private fun updateButtons(running: Boolean) {
         val supported = hasFrontCameraFeature()
         binding.startButton.isEnabled = supported && !running
         binding.stopButton.isEnabled = supported && running
+        binding.calibrateButton.isEnabled = supported && running
     }
 
     private fun setStatus(message: String, isError: Boolean = false) {

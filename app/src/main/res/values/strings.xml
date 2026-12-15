@@ -1,17 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">GazeCursor</string>
-    <string name="start_camera">Start Camera</string>
-    <string name="stop_camera">Stop Camera</string>
+    <string name="start_camera">Start Tracking</string>
+    <string name="stop_camera">Stop Tracking</string>
+    <string name="calibrate">Calibrate</string>
+    <string name="cancel_calibration">Cancel</string>
     <string name="grant_permission">Grant Permission</string>
     <string name="open_settings">Open Settings</string>
     <string name="preview_off">Camera is off</string>
-    <string name="status_idle">Tap Start Camera to begin.</string>
-    <string name="status_running">Front camera is running.</string>
-    <string name="status_stopped">Camera stopped.</string>
-    <string name="status_permission_needed">Camera permission is required to show the preview.</string>
+    <string name="sensitivity_label">Sensitivity</string>
+    <string name="debug_idle">Tracking off</string>
+    <string name="tracking_lost">Tracking lost</string>
+    <string name="cal_look_at_dot">Look at the dot</string>
+    <string name="cal_hold_steady">Hold your gaze steady and keep your head still</string>
+    <string name="calibration_progress_idle">Calibration: not running</string>
+    <string name="calibration_progress">Calibration: point %1$d of %2$d</string>
+    <string name="status_idle">Tap Start Tracking to begin.</string>
+    <string name="status_loading">Camera on. Loading eye-tracking model…</string>
+    <string name="status_tracking_uncalibrated">Tracking eyes — NOT calibrated. Tap Calibrate; the cursor stays hidden until then.</string>
+    <string name="status_tracking_calibrated">Tracking — calibration loaded (≈%1$d px error).</string>
+    <string name="status_tracking_calibrated_unknown">Tracking — calibration loaded.</string>
+    <string name="status_face_lost">Face lost — move into view.</string>
+    <string name="status_stopped">Tracking stopped.</string>
+    <string name="status_need_tracking">Start tracking before calibrating.</string>
+    <string name="status_permission_needed">Camera permission is required to track your eyes.</string>
     <string name="status_permission_denied">Camera permission was denied. You can grant it again to continue.</string>
     <string name="status_permission_blocked">Camera permission is blocked. Enable it in app settings to continue.</string>
     <string name="status_no_front_camera">This device has no front-facing camera.</string>
     <string name="status_camera_error">Could not start the camera: %1$s</string>
+    <string name="status_engine_error">%1$s</string>
 </resources>
