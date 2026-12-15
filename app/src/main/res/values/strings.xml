@@ -9,6 +9,7 @@
     <string name="open_settings">Open Settings</string>
     <string name="preview_off">Camera is off</string>
     <string name="sensitivity_label">Sensitivity</string>
+    <string name="smoothing_label">Smoothing</string>
     <string name="debug_idle">Tracking off</string>
     <string name="tracking_lost">Tracking lost</string>
     <string name="cal_look_at_dot">Look at the dot</string>
@@ -29,4 +30,9 @@
     <string name="status_no_front_camera">This device has no front-facing camera.</string>
     <string name="status_camera_error">Could not start the camera: %1$s</string>
     <string name="status_engine_error">%1$s</string>
+    <string name="run_everywhere">Run on whole phone</string>
+    <string name="accessibility_description">Lets GazeCursor tap, scroll and navigate other apps when you hold your gaze still.</string>
+    <string name="status_need_calibration">Calibrate first, then tap Run on whole phone.</string>
+    <string name="status_enable_overlay">Allow "Display over other apps" for GazeCursor, then come back and tap again.</string>
+    <string name="status_enable_accessibility">Turn on GazeCursor under Accessibility (Installed apps), then come back and tap again.</string>
 </resources>

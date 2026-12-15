@@ -19,6 +19,8 @@ class GazeFeatures(
     val openness: Float,
 
     val faceSize: Float,
+    val noseX: Float,
+    val noseY: Float,
 
     val usable: Boolean,
 
@@ -67,7 +69,7 @@ class GazeMapper(
             1.0, z[0], z[1], z[2], z[0] * z[1], z[0] * z[0], z[1] * z[1], z[3], z[4]
         )
 
-        fun fit(samples: List<CalSample>, lambda: Double = 0.01): GazeMapper? {
+        fun fit(samples: List<CalSample>, lambda: Double = 0.05): GazeMapper? {
             val n = samples.size
             if (n < N_PHI * 2) return null
 
@@ -200,5 +202,24 @@ class OneEuroFilter(
         dxPrev = dxHat
         tPrev = tSeconds
         return xHat
+    }
+}
+
+class FeatureSmoother(private val size: Int = 5) {
+    private val buf = ArrayDeque<FloatArray>()
+
+    fun reset() = buf.clear()
+
+    fun push(v: FloatArray): FloatArray {
+        buf.addLast(v)
+        if (buf.size > size) buf.removeFirst()
+        val out = FloatArray(v.size)
+        val tmp = FloatArray(buf.size)
+        for (k in v.indices) {
+            for ((i, b) in buf.withIndex()) tmp[i] = b[k]
+            tmp.sort()
+            out[k] = tmp[tmp.size / 2]
+        }
+        return out
     }
 }

@@ -71,7 +71,7 @@ class GazeCalculator {
             else -> null
         }
 
-        return GazeFeatures(u, v, r, yaw, pitch, openness, faceSize, reason == null, reason)
+        return GazeFeatures(u, v, r, yaw, pitch, openness, faceSize, noseNx, noseNy, reason == null, reason)
     }
 
     private fun eye(

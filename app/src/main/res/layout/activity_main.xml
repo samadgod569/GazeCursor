@@ -120,6 +120,28 @@
                 android:progress="50" />
         </LinearLayout>
 
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/smoothing_label"
+                android:textColor="@color/text_muted"
+                android:textSize="12sp" />
+
+            <SeekBar
+                android:id="@+id/smoothingSeek"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:max="100"
+                android:progress="70" />
+        </LinearLayout>
+
         <com.google.android.material.button.MaterialButton
             android:id="@+id/permissionButton"
             style="@style/Widget.Material3.Button.OutlinedButton"
@@ -128,6 +150,15 @@
             android:layout_marginTop="8dp"
             android:text="@string/grant_permission"
             android:visibility="gone" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/runEverywhereButton"
+            android:layout_width="match_parent"
+            android:layout_height="64dp"
+            android:layout_marginTop="12dp"
+            android:text="@string/run_everywhere"
+            android:textSize="16sp"
+            app:cornerRadius="16dp" />
 
         <LinearLayout
             android:layout_width="match_parent"

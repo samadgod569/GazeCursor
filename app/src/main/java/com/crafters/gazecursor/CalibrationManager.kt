@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.sqrt
 
@@ -21,9 +22,9 @@ class CalibrationManager(private val prefs: SharedPreferences) {
             floatArrayOf(0.12f, 0.50f), floatArrayOf(0.50f, 0.50f), floatArrayOf(0.88f, 0.50f),
             floatArrayOf(0.12f, 0.85f), floatArrayOf(0.50f, 0.85f), floatArrayOf(0.88f, 0.85f)
         )
-        private const val SETTLE_MS = 1200L
-        private const val SAMPLES_PER_POINT = 20
-        private const val MIN_SAMPLES = 10
+        private const val SETTLE_MS = 1500L
+        private const val SAMPLES_PER_POINT = 30
+        private const val MIN_SAMPLES = 15
         private const val COLLECT_TIMEOUT_MS = 9000L
         private const val MAX_RETRIES = 3
         private const val WINDOW = 8
@@ -39,6 +40,24 @@ class CalibrationManager(private val prefs: SharedPreferences) {
         private set
     var lastErrorPx: Float? = null
         private set
+
+    var headRef: FloatArray? = null
+        private set
+
+    private var refSize = 0f
+    private var refX = 0f
+    private var refY = 0f
+    private var refN = 0
+
+    fun headDeviation(f: GazeFeatures): String? {
+        val m = mapper ?: return null
+        val ref = headRef ?: return null
+        if (abs(f.yaw - m.mean[3].toFloat()) > 0.08f || abs(f.pitch - m.mean[4].toFloat()) > 0.08f)
+            return "Head turned since calibration"
+        if (ref[0] > 0f && abs(f.faceSize / ref[0] - 1f) > 0.18f) return "Moved closer/farther since calibration"
+        if (hypot(f.noseX - ref[1], f.noseY - ref[2]) > 0.12f) return "Head moved since calibration"
+        return null
+    }
 
     val isActive: Boolean get() = phase != Phase.IDLE
 
@@ -62,6 +81,7 @@ class CalibrationManager(private val prefs: SharedPreferences) {
         pointIdx = 0
         retries = 0
         allSamples.clear()
+        refSize = 0f; refX = 0f; refY = 0f; refN = 0
         beginSettling(nowMs)
     }
 
@@ -74,6 +94,7 @@ class CalibrationManager(private val prefs: SharedPreferences) {
 
     fun clearSaved() {
         mapper = null
+        headRef = null
         lastErrorPx = null
         prefs.edit().remove(PREF_KEY).apply()
     }
@@ -145,7 +166,13 @@ class CalibrationManager(private val prefs: SharedPreferences) {
     private fun finishPoint(nowMs: Long) {
         val t = TARGETS[pointIdx]
         val kept = rejectOutliers(pointSamples)
-        for (s in kept) allSamples.add(CalSample(s.toVector(), t[0], t[1], pointIdx))
+        for (s in kept) {
+            allSamples.add(CalSample(s.toVector(), t[0], t[1], pointIdx))
+            refSize += s.faceSize
+            refX += s.noseX
+            refY += s.noseY
+            refN++
+        }
         pointIdx++
         retries = 0
         if (pointIdx >= TARGETS.size) finish() else beginSettling(nowMs)
@@ -153,6 +180,7 @@ class CalibrationManager(private val prefs: SharedPreferences) {
 
     private fun finish() {
         val samples = ArrayList(allSamples)
+        val ref = if (refN > 0) floatArrayOf(refSize / refN, refX / refN, refY / refN) else null
         cancel()
         val m = GazeMapper.fit(samples)
         if (m == null) {
@@ -162,8 +190,9 @@ class CalibrationManager(private val prefs: SharedPreferences) {
         val cv = GazeMapper.crossValidate(samples, viewW, viewH)
         val train = GazeMapper.trainingError(m, samples, viewW, viewH)
         mapper = m
+        headRef = ref
         lastErrorPx = cv ?: train
-        save(m, lastErrorPx)
+        save(m, lastErrorPx, ref)
         val msg = "Calibrated. Fit error ≈ ${train.toInt()} px on the targets" +
             (if (cv != null) ", ≈ ${cv.toInt()} px leave-one-point-out (pessimistic)." else ".") +
             " Real-world accuracy depends on lighting and keeping your head steady."
@@ -203,13 +232,14 @@ class CalibrationManager(private val prefs: SharedPreferences) {
         return if (kept.size >= 6) kept else list
     }
 
-    private fun save(m: GazeMapper, err: Float?) {
+    private fun save(m: GazeMapper, err: Float?, ref: FloatArray?) {
         val o = JSONObject()
         o.put("mean", JSONArray(m.mean.toList()))
         o.put("std", JSONArray(m.std.toList()))
         o.put("wx", JSONArray(m.wx.toList()))
         o.put("wy", JSONArray(m.wy.toList()))
         if (err != null) o.put("err", err.toDouble())
+        if (ref != null) o.put("ref", JSONArray(ref.map { it.toDouble() }))
         prefs.edit().putString(PREF_KEY, o.toString()).apply()
     }
 
@@ -229,6 +259,10 @@ class CalibrationManager(private val prefs: SharedPreferences) {
                 wx.size == GazeMapper.N_PHI && wy.size == GazeMapper.N_PHI
             ) {
                 mapper = GazeMapper(mean, std, wx, wy)
+                if (o.has("ref")) {
+                    val a = o.getJSONArray("ref")
+                    if (a.length() == 3) headRef = floatArrayOf(a.getDouble(0).toFloat(), a.getDouble(1).toFloat(), a.getDouble(2).toFloat())
+                }
                 lastErrorPx = if (o.has("err")) o.getDouble("err").toFloat() else null
             }
         } catch (_: Exception) {

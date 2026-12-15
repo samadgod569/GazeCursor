@@ -40,6 +40,7 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
     companion object {
         private const val PREFS = "gazecursor"
         private const val PREF_SENSITIVITY = "sensitivity_progress"
+        private const val PREF_SMOOTHING = "smoothing_progress"
         private const val LOST_GRACE_MS = 250L
         private const val DEBUG_INTERVAL_MS = 100L
     }
@@ -67,6 +68,9 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
     private var lostSinceMs = 0L
     private var faceLostShown = false
     private var lastDebugMs = 0L
+    private var headMoved = false
+    private var headMovedReason = ""
+    private val smoother = FeatureSmoother(5)
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -99,10 +103,12 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
 
         applyInsets()
         setupSensitivity()
+        setupSmoothing()
 
         binding.startButton.setOnClickListener { onStartClicked() }
         binding.stopButton.setOnClickListener { onStopClicked() }
         binding.calibrateButton.setOnClickListener { onCalibrateClicked() }
+        binding.runEverywhereButton.setOnClickListener { onRunEverywhere() }
         binding.cancelCalibrationButton.setOnClickListener {
             calibration.cancel()
             endCalibrationUi()
@@ -161,6 +167,22 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
+    private fun setupSmoothing() {
+        val saved = prefs.getInt(PREF_SMOOTHING, 70)
+        binding.smoothingSeek.progress = saved
+        binding.cursorView.smoothing = saved / 100f
+        binding.smoothingSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
+                if (fromUser) binding.cursorView.smoothing = progress / 100f
+            }
+
+            override fun onStartTrackingTouch(sb: SeekBar) {}
+            override fun onStopTrackingTouch(sb: SeekBar) {
+                prefs.edit().putInt(PREF_SMOOTHING, sb.progress).apply()
+            }
+        })
+    }
+
     private fun setupSensitivity() {
         val saved = prefs.getInt(PREF_SENSITIVITY, 50)
         binding.sensitivitySeek.progress = saved
@@ -195,6 +217,33 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
         }
     }
 
+    private fun onRunEverywhere() {
+        if (calibration.mapper == null) {
+            setStatus(getString(R.string.status_need_calibration), isError = true)
+            return
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            setStatus(getString(R.string.status_enable_overlay), isError = true)
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+            )
+            return
+        }
+        if (GazeAccessibilityService.instance == null) {
+            setStatus(getString(R.string.status_enable_accessibility), isError = true)
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            return
+        }
+        if (!hasCameraPermission()) {
+            requestCameraPermission()
+            return
+        }
+        trackingRequested = false
+        releaseTracking()
+        ContextCompat.startForegroundService(this, Intent(this, GazeService::class.java))
+        moveTaskToBack(true)
+    }
+
     private fun onStopClicked() {
         trackingRequested = false
         releaseTracking()
@@ -211,6 +260,8 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
         binding.cursorView.trackingLost = false
         faceLostShown = false
         binding.bottomPanel.visibility = View.INVISIBLE
+        headMoved = false
+        smoother.reset()
         binding.calibrationView.visibility = View.VISIBLE
         binding.cancelCalibrationButton.visibility = View.VISIBLE
         calibration.start(cv.width, cv.height, SystemClock.uptimeMillis())
@@ -293,7 +344,7 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
                     .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                     .setResolutionStrategy(
                         ResolutionStrategy(
-                            Size(640, 480),
+                            Size(960, 720),
                             ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                         )
                     )
@@ -348,6 +399,8 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
         binding.debugText.text = getString(R.string.debug_idle)
         binding.root.keepScreenOn = false
         faceLostShown = false
+        headMoved = false
+        smoother.reset()
         lostSinceMs = 0L
         updateButtons(running = false)
     }
@@ -405,9 +458,24 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
             return
         }
 
-        if (usable != null) {
-            val p = mapper.predict(usable)
-            binding.cursorView.updateGaze(p[0], p[1], now)
+        if (usable == null) {
+            smoother.reset()
+        } else {
+            val dev = calibration.headDeviation(usable)
+            if (dev != null) {
+                if (!headMoved || dev != headMovedReason) {
+                    headMoved = true
+                    headMovedReason = dev
+                    refreshStatus()
+                }
+            } else {
+                if (headMoved) {
+                    headMoved = false
+                    refreshStatus()
+                }
+                val p = mapper.predict(smoother.push(usable.toVector()))
+                binding.cursorView.updateGaze(p[0], p[1], now)
+            }
         }
     }
 
@@ -448,6 +516,7 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
         if (engine == null) return
         when {
             faceLostShown -> setStatus(getString(R.string.status_face_lost), isError = true)
+            headMoved -> setStatus("$headMovedReason. Return to your calibration position or recalibrate.", isError = true)
             !engineReady -> setStatus(getString(R.string.status_loading))
             calibration.mapper == null -> setStatus(getString(R.string.status_tracking_uncalibrated))
             else -> {
