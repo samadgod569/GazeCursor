@@ -1,3 +1,5 @@
+import java.net.URI
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -53,7 +55,7 @@ val downloadFaceLandmarkerModel by tasks.registering {
     onlyIf { !faceLandmarkerFile.exists() }
     doLast {
         faceLandmarkerFile.parentFile.mkdirs()
-        java.net.URI(faceLandmarkerUrl).toURL().openStream().use { input ->
+        URI(faceLandmarkerUrl).toURL().openStream().use { input ->
             faceLandmarkerFile.outputStream().use { input.copyTo(it) }
         }
         check(faceLandmarkerFile.length() > 1_000_000) {
