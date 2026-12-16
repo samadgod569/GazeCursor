@@ -3,7 +3,9 @@ package com.crafters.gazecursor
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.graphics.Rect
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 
 /** Lets GazeService tap, swipe and press Back/Home/Recents in any app. */
 class GazeAccessibilityService : AccessibilityService() {
@@ -37,6 +39,34 @@ class GazeAccessibilityService : AccessibilityService() {
     fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long = 350) {
         val p = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
         dispatch(GestureDescription.StrokeDescription(p, 0, ms))
+    }
+
+    private var cache = emptyList<Rect>()
+    private var cacheAt = 0L
+
+    /** Bounds of clickable on-screen elements (cached ~300 ms). */
+    fun clickableTargets(): List<Rect> {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - cacheAt < 300) return cache
+        cacheAt = now
+        val out = ArrayList<Rect>()
+        val root = rootInActiveWindow
+        if (root != null) {
+            collect(root, out)
+        }
+        cache = out
+        return out
+    }
+
+    private fun collect(n: AccessibilityNodeInfo, out: MutableList<Rect>) {
+        if (n.isVisibleToUser) {
+            if (n.isClickable && n.isEnabled) {
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (!r.isEmpty && out.size < 400) out.add(r)
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { collect(it, out) }
+        }
     }
 
     fun global(action: Int) = performGlobalAction(action)

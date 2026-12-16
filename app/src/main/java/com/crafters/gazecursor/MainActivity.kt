@@ -71,7 +71,7 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
     private var lastDebugMs = 0L
     private var headMoved = false
     private var headMovedReason = ""
-    private val smoother = FeatureSmoother(5)
+    private val smoother = FeatureSmoother(3)
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -345,7 +345,7 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
                     .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                     .setResolutionStrategy(
                         ResolutionStrategy(
-                            Size(960, 720),
+                            Size(640, 480),
                             ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                         )
                     )
@@ -514,7 +514,19 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
 
     override fun onFinished(success: Boolean, message: String) {
         endCalibrationUi()
-        setStatus(message, isError = !success)
+        var text = message
+        val auto = calibration.suggestedSmoothing
+        if (success && auto != null) {
+            // Per-device auto-tune: 1.0x already means "gaze range covers the whole screen"
+            // (the cursor view applies the gain from the calibration dot layout), and smoothing
+            // follows how jittery the tracking turned out on this phone and camera.
+            binding.sensitivitySeek.progress = 50
+            binding.smoothingSeek.progress = auto
+            binding.cursorView.smoothing = auto / 100f
+            prefs.edit().putInt(PREF_SENSITIVITY, 50).putInt(PREF_SMOOTHING, auto).apply()
+            text += " Auto-tuned for this phone: full-screen coverage, smoothing $auto%."
+        }
+        setStatus(text, isError = !success)
     }
 
     private fun refreshStatus() {

@@ -45,7 +45,7 @@ class EyeTrackingEngine(
     companion object {
         private const val TAG = "EyeTrackingEngine"
         const val MODEL_ASSET = "face_landmarker.task"
-        const val MIN_FRAME_INTERVAL_MS = 33L
+        const val MIN_FRAME_INTERVAL_MS = 12L
         private const val STALL_TIMEOUT_MS = 700L
     }
 

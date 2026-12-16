@@ -17,11 +17,18 @@ class CalibrationManager(private val prefs: SharedPreferences) {
     }
 
     companion object {
-        val TARGETS = arrayOf(
-            floatArrayOf(0.12f, 0.15f), floatArrayOf(0.50f, 0.15f), floatArrayOf(0.88f, 0.15f),
-            floatArrayOf(0.12f, 0.50f), floatArrayOf(0.50f, 0.50f), floatArrayOf(0.88f, 0.50f),
-            floatArrayOf(0.12f, 0.85f), floatArrayOf(0.50f, 0.85f), floatArrayOf(0.88f, 0.85f)
-        )
+        // 4x4 grid (corners and edges included, where webcam gaze error is largest), snake order
+        // so the eyes travel the shortest distance between dots.
+        private val GX = floatArrayOf(0.12f, 0.373f, 0.627f, 0.88f)
+        private val GY = floatArrayOf(0.15f, 0.383f, 0.617f, 0.85f)
+        val TARGETS: Array<FloatArray> = Array(16) { i ->
+            val row = i / 4
+            val col = if (row % 2 == 0) i % 4 else 3 - i % 4
+            floatArrayOf(GX[col], GY[row])
+        }
+        /** Gaze->screen gain that makes the calibrated dot range (not the dots' margin) span the whole screen. */
+        val GAIN_X: Float = 1f / (TARGETS.maxOf { it[0] } - TARGETS.minOf { it[0] })
+        val GAIN_Y: Float = 1f / (TARGETS.maxOf { it[1] } - TARGETS.minOf { it[1] })
         private const val SETTLE_MS = 1500L
         private const val SAMPLES_PER_POINT = 30
         private const val MIN_SAMPLES = 15
@@ -30,7 +37,7 @@ class CalibrationManager(private val prefs: SharedPreferences) {
         private const val WINDOW = 8
         private const val STABLE_UV = 0.02f
         private const val STABLE_HEAD = 0.02f
-        private const val PREF_KEY = "gaze_mapper_v1"
+        private const val PREF_KEY = "gaze_mapper_v2"
     }
 
     private enum class Phase { IDLE, SETTLING, COLLECTING }
@@ -42,6 +49,10 @@ class CalibrationManager(private val prefs: SharedPreferences) {
         private set
 
     var headRef: FloatArray? = null
+        private set
+
+    /** 0..100 smoothing suggested from this device's measured jitter (null if unknown). */
+    var suggestedSmoothing: Int? = null
         private set
 
     private var refSize = 0f
@@ -211,9 +222,11 @@ class CalibrationManager(private val prefs: SharedPreferences) {
             return
         }
 
+        val samplesCopy = ArrayList(allSamples)
         cancel()
         mapper = res.mapper
         headRef = ref
+        suggestedSmoothing = smoothingFromJitter(jitterPx(res.mapper, samplesCopy))
         lastErrorPx = res.cvErrPx
         save(res.mapper, lastErrorPx, ref)
 
@@ -236,6 +249,37 @@ class CalibrationManager(private val prefs: SharedPreferences) {
         }
         listener?.onFinished(true, msg.toString().trim())
     }
+
+    /** Average on-screen wobble (px) of the raw prediction while the user holds a steady gaze. */
+    private fun jitterPx(m: GazeMapper, samples: List<CalSample>): Float {
+        var sum = 0f
+        var n = 0
+        for ((_, list) in samples.groupBy { it.targetIndex }) {
+            if (list.size < 5) continue
+            val xs = FloatArray(list.size)
+            val ys = FloatArray(list.size)
+            for ((i, s) in list.withIndex()) {
+                val p = m.predict(s.features)
+                xs[i] = p[0] * viewW * GAIN_X
+                ys[i] = p[1] * viewH * GAIN_Y
+            }
+            sum += hypot(stdArr(xs), stdArr(ys))
+            n++
+        }
+        return if (n == 0) 25f else sum / n
+    }
+
+    private fun stdArr(a: FloatArray): Float {
+        var mean = 0f
+        for (v in a) mean += v
+        mean /= a.size
+        var s = 0f
+        for (v in a) s += (v - mean) * (v - mean)
+        return sqrt(s / a.size)
+    }
+
+    private fun smoothingFromJitter(j: Float): Int =
+        (20f + 70f * ((j - 8f) / 45f).coerceIn(0f, 1f)).toInt()
 
     private fun isStable(): Boolean =
         stdOf { it.u } < STABLE_UV && stdOf { it.v } < STABLE_UV &&
@@ -277,8 +321,9 @@ class CalibrationManager(private val prefs: SharedPreferences) {
         o.put("wx", JSONArray(m.wx.toList()))
         o.put("wy", JSONArray(m.wy.toList()))
         if (err != null) o.put("err", err.toDouble())
+        suggestedSmoothing?.let { o.put("smooth", it) }
         if (ref != null) o.put("ref", JSONArray(ref.map { it.toDouble() }))
-        prefs.edit().putString(PREF_KEY, o.toString()).apply()
+        prefs.edit().putString(PREF_KEY, o.toString()).remove("drift_x").remove("drift_y").apply()
     }
 
     private fun load() {
@@ -301,6 +346,7 @@ class CalibrationManager(private val prefs: SharedPreferences) {
                     val a = o.getJSONArray("ref")
                     if (a.length() == 3) headRef = floatArrayOf(a.getDouble(0).toFloat(), a.getDouble(1).toFloat(), a.getDouble(2).toFloat())
                 }
+                if (o.has("smooth")) suggestedSmoothing = o.getInt("smooth")
                 lastErrorPx = if (o.has("err")) o.getDouble("err").toFloat() else null
             }
         } catch (_: Exception) {

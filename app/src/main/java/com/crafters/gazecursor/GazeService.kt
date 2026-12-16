@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
@@ -47,11 +48,19 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
         @Volatile var running = false
         private const val CHANNEL = "gaze"
         private const val NOTIF_ID = 1
-        private const val DWELL_MS = 1200L
+        private const val DWELL_MS = 900L
+        private const val SNAP_DP = 64f
+        private const val DRIFT_RATE = 0.2f
+        private const val DRIFT_LIMIT = 0.1f
+        private const val RECAL_LIMIT = 0.25f
+        private const val ZOOM_RADIUS_DP = 90f
+        private const val ZOOM_SCALE = 3f
+        private const val ZOOM_TIMEOUT_MS = 6000L
+        private const val SNAP_RELEASE_DP = 96f
         private const val DWELL_RADIUS_DP = 40f
         private const val LOST_GRACE_MS = 250L
-        private const val BLINK_MIN_MS = 600L
-        private const val BLINK_MAX_MS = 2500L
+        private const val BLINK_MIN_MS = 230L
+        private const val BLINK_MAX_MS = 900L
         private const val GREEN = 0xFF4ADE80.toInt()
         private const val ORANGE = 0xFFFB923C.toInt()
     }
@@ -63,7 +72,7 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
     private var provider: ProcessCameraProvider? = null
     private var analysis: ImageAnalysis? = null
     private var mapper: GazeMapper? = null
-    private val smoother = FeatureSmoother(5)
+    private val smoother = FeatureSmoother(3)
     private val handler = Handler(Looper.getMainLooper())
 
     private val latest = AtomicReference<TrackingFrame?>(null)
@@ -81,7 +90,7 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
     private var cooldownUntil = 0L
 
     private var blinkEnabled = true
-    private var dwellEnabled = true
+    private var dwellEnabled = false
     private var closedSince = 0L
     private class Pos(val t: Long, val x: Float, val y: Float)
     private val history = ArrayDeque<Pos>()
@@ -107,10 +116,13 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
         }
 
         blinkEnabled = prefs.getBoolean("click_blink", true)
-        dwellEnabled = prefs.getBoolean("click_dwell", true)
+        dwellEnabled = prefs.getBoolean("click_dwell_v2", false)
+        zoomEnabled = prefs.getBoolean("double_dwell", false)
         startAsForeground()
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         addCursorOverlay(prefs.getInt("sensitivity_progress", 50), prefs.getInt("smoothing_progress", 70))
+        cursor.driftX = prefs.getFloat("drift_x", 0f)
+        cursor.driftY = prefs.getFloat("drift_y", 0f)
         addControlBar()
         running = true
 
@@ -191,6 +203,7 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
         btn("▣") { a()?.global(AccessibilityService.GLOBAL_ACTION_RECENTS) }
         btn("▲") { scroll(up = true) }
         btn("▼") { scroll(up = false) }
+        btn("◎") { startRecal() }
         btn("⏸") { it.text = if (paused) "⏸" else "▶"; paused = !paused; cursor.paused = paused }
         btn("⚙") {
             startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -204,8 +217,13 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
         btn("⏱") {
             dwellEnabled = !dwellEnabled
             it.alpha = if (dwellEnabled) 1f else 0.35f
-            prefs.edit().putBoolean("click_dwell", dwellEnabled).apply()
+            prefs.edit().putBoolean("click_dwell_v2", dwellEnabled).apply()
         }.alpha = if (dwellEnabled) 1f else 0.35f
+        btn("🔍") {
+            zoomEnabled = !zoomEnabled
+            it.alpha = if (zoomEnabled) 1f else 0.35f
+            prefs.edit().putBoolean("double_dwell", zoomEnabled).apply()
+        }.alpha = if (zoomEnabled) 1f else 0.35f
         btn("✕") { stopSelf() }
 
         val lp = overlayParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, true)
@@ -233,7 +251,7 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
                 val sel = ResolutionSelector.Builder()
                     .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                     .setResolutionStrategy(
-                        ResolutionStrategy(Size(960, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                        ResolutionStrategy(Size(640, 480), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
                     ).build()
                 val an = ImageAnalysis.Builder()
                     .setResolutionSelector(sel)
@@ -286,7 +304,7 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
             history.addLast(Pos(now, cursor.cursorX, cursor.cursorY))
             while (history.isNotEmpty() && now - history.first().t > 1000) history.removeFirst()
         }
-        if (dwellEnabled && closedSince == 0L) updateDwell(now) else if (closedSince == 0L) cursor.dwellProgress = 0f
+        if (recalState != 0) updateRecal(now) else if (zoomRects != null) { if (closedSince == 0L) updateZoom(now) } else if (dwellEnabled && closedSince == 0L) updateDwell(now) else if (closedSince == 0L) cursor.dwellProgress = 0f
     }
 
     /** Long deliberate blink (0.6s+) = tap where you were looking just before closing your eyes. */
@@ -310,14 +328,169 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
             cursor.arcColor = GREEN
             cursor.dwellProgress = 0f
             if (d in BLINK_MIN_MS..BLINK_MAX_MS) {
-                val stable = history.lastOrNull { it.t <= start - 150 }
-                val x = stable?.x ?: cursor.cursorX
-                val y = stable?.y ?: cursor.cursorY
+                if (zoomRects != null) {
+                    val i = history.lastOrNull { it.t <= start - 100 }?.let { zoomIdxAt(it.x, it.y) } ?: cursor.zoomSel
+                    if (i >= 0) pickZoom(i, now) else exitZoom(now)
+                    return
+                }
+                val stable = history.lastOrNull { it.t <= start - 100 }
+                var x = stable?.x ?: cursor.cursorX
+                var y = stable?.y ?: cursor.cursorY
+                snap(x, y)?.let { x = it.first; y = it.second }
                 GazeAccessibilityService.instance?.tap(x, y)
-                cooldownUntil = now + 800
+                cooldownUntil = now + 600
                 dwellStart = 0L
             }
         }
+    }
+
+    // ---- Two-stage zoom: when a dwell is ambiguous (2+ targets nearby) show them enlarged and dwell again.
+    private var zoomRects: List<android.graphics.Rect>? = null
+    private var zoomBoxes: List<RectF>? = null
+    private var zoomEnabled = false
+    private var zoomStartAt = 0L
+    private var zoomGaze: Pair<Float, Float>? = null
+
+    private fun zoomIdxAt(x: Float, y: Float): Int {
+        val boxes = zoomBoxes ?: return -1
+        var best = -1
+        var bd = Float.MAX_VALUE
+        boxes.forEachIndexed { i, b ->
+            val d = hypot(maxOf(b.left - x, 0f, x - b.right), maxOf(b.top - y, 0f, y - b.bottom))
+            if (d < bd) { bd = d; best = i }
+        }
+        return if (bd < 48 * dp) best else -1
+    }
+
+    private fun enterZoom(gx: Float, gy: Float, now: Long): Boolean {
+        val targets = GazeAccessibilityService.instance?.clickableTargets() ?: return false
+        val near = targets.filter {
+            hypot(maxOf(it.left - gx, 0f, gx - it.right), maxOf(it.top - gy, 0f, gy - it.bottom)) < ZOOM_RADIUS_DP * dp
+        }.sortedBy { it.width() * it.height() }.take(12)
+        if (near.size < 2) return false
+        val cxs = cursor.width / 2f
+        val cys = cursor.height / 2f
+        val boxes = near.map {
+            RectF(
+                cxs + (it.left - gx) * ZOOM_SCALE, cys + (it.top - gy) * ZOOM_SCALE,
+                cxs + (it.right - gx) * ZOOM_SCALE, cys + (it.bottom - gy) * ZOOM_SCALE
+            )
+        }
+        zoomRects = near
+        zoomBoxes = boxes
+        zoomStartAt = now
+        zoomGaze = Pair(gx, gy)
+        cursor.zoomBoxes = boxes
+        cursor.zoomSel = -1
+        cursor.snapX = null; cursor.snapY = null
+        lockedRect = null
+        dwellStart = 0L
+        return true
+    }
+
+    private fun exitZoom(now: Long) {
+        zoomRects = null; zoomBoxes = null
+        cursor.zoomBoxes = null; cursor.zoomSel = -1
+        cursor.dwellProgress = 0f
+        dwellStart = 0L
+        cooldownUntil = now + 800
+    }
+
+    private fun updateZoom(now: Long) {
+        if (!cursor.hasCursor || paused || cursor.trackingLost || now - zoomStartAt > ZOOM_TIMEOUT_MS) {
+            exitZoom(now); return
+        }
+        val idx = zoomIdxAt(cursor.cursorX, cursor.cursorY)
+        if (idx != cursor.zoomSel) {
+            cursor.zoomSel = idx
+            dwellStart = now
+            cursor.dwellProgress = 0f
+            cursor.invalidate()
+            return
+        }
+        if (idx < 0 || now < cooldownUntil) { cursor.dwellProgress = 0f; return }
+        val prog = ((now - dwellStart) / DWELL_MS.toFloat()).coerceIn(0f, 1f)
+        cursor.dwellProgress = prog
+        if (prog >= 1f) pickZoom(idx, now)
+    }
+
+    private fun pickZoom(idx: Int, now: Long) {
+        val r = zoomRects?.getOrNull(idx)
+        exitZoom(now)
+        if (r != null) {
+            zoomGaze?.let {
+                cursor.nudgeDrift(it.first, it.second, r.exactCenterX(), r.exactCenterY(), DRIFT_RATE, DRIFT_LIMIT)
+                saveDrift()
+            }
+            GazeAccessibilityService.instance?.tap(r.exactCenterX(), r.exactCenterY())
+        }
+    }
+
+    private fun saveDrift() {
+        getSharedPreferences("gazecursor", Context.MODE_PRIVATE).edit()
+            .putFloat("drift_x", cursor.driftX).putFloat("drift_y", cursor.driftY).apply()
+    }
+
+    /** A dwell on a target is evidence of where the user really looked: learn from it slowly. */
+    private fun learnFromHit(tx: Float, ty: Float) {
+        cursor.nudgeDrift(cursor.cursorX, cursor.cursorY, tx, ty, DRIFT_RATE, DRIFT_LIMIT)
+        saveDrift()
+    }
+
+    // ---- One-point recalibration: look at the center dot for ~1 s, the cursor offset is corrected.
+    private var recalState = 0 // 0 off, 1 settling, 2 collecting
+    private var recalAt = 0L
+    private var recalSumX = 0f
+    private var recalSumY = 0f
+    private var recalN = 0
+
+    private fun startRecal() {
+        exitZoom(android.os.SystemClock.uptimeMillis())
+        recalState = 1
+        recalAt = android.os.SystemClock.uptimeMillis()
+        recalSumX = 0f; recalSumY = 0f; recalN = 0
+        cursor.recalTarget = true
+        cursor.snapX = null; cursor.snapY = null
+    }
+
+    private fun updateRecal(now: Long) {
+        if (!cursor.hasCursor || cursor.trackingLost) return
+        if (recalState == 1) {
+            if (now - recalAt > 1200) { recalState = 2; recalAt = now }
+            return
+        }
+        recalSumX += cursor.cursorX; recalSumY += cursor.cursorY; recalN++
+        cursor.dwellProgress = ((now - recalAt) / 1200f).coerceIn(0f, 1f)
+        if (now - recalAt >= 1200 && recalN >= 5) {
+            cursor.nudgeDrift(recalSumX / recalN, recalSumY / recalN, cursor.width / 2f, cursor.height / 2f, 1f, RECAL_LIMIT)
+            recalState = 0
+            cursor.recalTarget = false
+            cursor.dwellProgress = 0f
+            cooldownUntil = now + 800
+            dwellStart = 0L
+            saveDrift()
+        }
+    }
+
+    private var lockedRect: android.graphics.Rect? = null
+
+    /** Snap gaze to the nearest clickable element; hysteresis keeps the lock until gaze clearly leaves. */
+    private fun snap(x: Float, y: Float): Pair<Float, Float>? {
+        val targets = GazeAccessibilityService.instance?.clickableTargets() ?: return null
+        fun dist(r: android.graphics.Rect): Float {
+            val dx = maxOf(r.left - x, 0f, x - r.right)
+            val dy = maxOf(r.top - y, 0f, y - r.bottom)
+            return hypot(dx, dy)
+        }
+        val cur = lockedRect
+        if (cur != null && targets.any { it == cur } && dist(cur) < SNAP_RELEASE_DP * dp) {
+            return Pair(cur.exactCenterX(), cur.exactCenterY())
+        }
+        // Prefer small (icon/button-sized) targets over huge containers.
+        val best = targets.filter { dist(it) < SNAP_DP * dp }
+            .minByOrNull { dist(it) + (it.width() * it.height()) / (dp * dp * 400f) }
+        lockedRect = best
+        return best?.let { Pair(it.exactCenterX(), it.exactCenterY()) }
     }
 
     private fun updateDwell(now: Long) {
@@ -326,8 +499,11 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
             dwellStart = 0L
             return
         }
-        val x = cursor.cursorX
-        val y = cursor.cursorY
+        val snapped = snap(cursor.cursorX, cursor.cursorY)
+        cursor.snapX = snapped?.first
+        cursor.snapY = snapped?.second
+        val x = snapped?.first ?: cursor.cursorX
+        val y = snapped?.second ?: cursor.cursorY
         if (dwellStart == 0L || hypot(x - anchorX, y - anchorY) > DWELL_RADIUS_DP * dp) {
             anchorX = x; anchorY = y
             dwellStart = now
@@ -338,6 +514,8 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
         val prog = ((now - dwellStart) / DWELL_MS.toFloat()).coerceIn(0f, 1f)
         cursor.dwellProgress = prog
         if (prog >= 1f) {
+            if (zoomEnabled && enterZoom(cursor.cursorX, cursor.cursorY, now)) return
+            if (snapped != null) learnFromHit(anchorX, anchorY)
             GazeAccessibilityService.instance?.tap(anchorX, anchorY)
             cursor.dwellProgress = 0f
             dwellStart = now

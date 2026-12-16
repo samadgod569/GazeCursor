@@ -14,6 +14,34 @@ class GazeCursorView @JvmOverloads constructor(
 
     var sensitivity = 1f
 
+    /** Learned screen-space correction (fraction of screen size), nudged by dwell hits / recalibration. */
+    var driftX = 0f
+    var driftY = 0f
+    /** Draws a recalibration dot at the screen center. */
+    var recalTarget = false
+        set(v) { field = v; invalidate() }
+
+    /** Move the learned offset so a gaze at (gx,gy) would have landed on (tx,ty). */
+    fun nudgeDrift(gx: Float, gy: Float, tx: Float, ty: Float, rate: Float, limit: Float) {
+        if (width == 0 || height == 0) return
+        driftX = (driftX + rate * (tx - gx) / width).coerceIn(-limit, limit)
+        driftY = (driftY + rate * (ty - gy) / height).coerceIn(-limit, limit)
+    }
+
+    /** When set, the cursor is drawn locked on this snapped target point. */
+    var snapX: Float? = null
+    var snapY: Float? = null
+    /** Zoom picker: enlarged candidate boxes (screen coords) and the one under gaze (-1 = none). */
+    var zoomBoxes: List<RectF>? = null
+        set(v) { field = v; invalidate() }
+    var zoomSel = -1
+    private val dimPaint = Paint().apply { color = 0xB3000000.toInt() }
+    private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF334155.toInt() }
+    private val boxSelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF0E7490.toInt() }
+    private val boxStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 2 * resources.displayMetrics.density; color = 0xFFFFFFFF.toInt()
+    }
+
     val cursorX get() = cx
     val cursorY get() = cy
     val hasCursor get() = hasPosition
@@ -52,7 +80,8 @@ class GazeCursorView @JvmOverloads constructor(
 
     private val dp = resources.displayMetrics.density
 
-    private fun makeFilter() = OneEuroFilter(1.5 - 1.38 * smoothing, 0.002)
+    // Filters work in units of "screen heights" so the speed-adaptive part behaves the same on every phone.
+    private fun makeFilter() = OneEuroFilter(2.2 - 1.9 * smoothing, 14.0, 3.0)
 
     private var fx = makeFilter()
     private var fy = makeFilter()
@@ -79,11 +108,12 @@ class GazeCursorView @JvmOverloads constructor(
         if (width == 0 || height == 0) return
         val w = width.toFloat()
         val h = height.toFloat()
-        val sx = ((0.5f + (nx - 0.5f) * sensitivity) * w).coerceIn(0f, w)
-        val sy = ((0.5f + (ny - 0.5f) * sensitivity) * h).coerceIn(0f, h)
+        // GAIN_X/Y stretch the calibrated dot range (12%..88%) to the full screen edge to edge.
+        val sx = ((0.5f + (nx - 0.5f) * sensitivity * CalibrationManager.GAIN_X + driftX) * w).coerceIn(0f, w)
+        val sy = ((0.5f + (ny - 0.5f) * sensitivity * CalibrationManager.GAIN_Y + driftY) * h).coerceIn(0f, h)
         val t = timeMs / 1000.0
-        val tx = fx.filter(sx.toDouble(), t).toFloat()
-        val ty = fy.filter(sy.toDouble(), t).toFloat()
+        val tx = (fx.filter((sx / h).toDouble(), t) * h).toFloat()
+        val ty = (fy.filter((sy / h).toDouble(), t) * h).toFloat()
         if (!hasPosition) {
             cx = tx
             cy = ty
@@ -92,7 +122,7 @@ class GazeCursorView @JvmOverloads constructor(
             val ddx = tx - cx
             val ddy = ty - cy
             val d = hypot(ddx, ddy)
-            val dead = smoothing * 36 * dp
+            val dead = smoothing * 10 * dp
             if (d > dead) {
                 val k = (d - dead) / d
                 cx += ddx * k
@@ -112,6 +142,20 @@ class GazeCursorView @JvmOverloads constructor(
     }
 
     override fun onDraw(canvas: Canvas) {
+        val cx = snapX ?: this.cx
+        val cy = snapY ?: this.cy
+        if (recalTarget) {
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), dimPaint)
+            canvas.drawCircle(width / 2f, height / 2f, 22 * dp, boxStroke)
+            canvas.drawCircle(width / 2f, height / 2f, 7 * dp, dotPaint)
+        }
+        zoomBoxes?.let { boxes ->
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), dimPaint)
+            boxes.forEachIndexed { i, b ->
+                canvas.drawRoundRect(b, 8 * dp, 8 * dp, if (i == zoomSel) boxSelPaint else boxPaint)
+                canvas.drawRoundRect(b, 8 * dp, 8 * dp, boxStroke)
+            }
+        }
         if (hasPosition) {
             if (trackingLost) {
                 canvas.drawCircle(cx, cy, 16 * dp, ringPaint)
