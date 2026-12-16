@@ -241,7 +241,6 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                     .build().also { it.setAnalyzer(e.analysisExecutor, e.analyzer) }
                 analysis = an
-                p.unbindAll()
                 p.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, an)
             } catch (ex: Exception) {
                 Toast.makeText(this, "Camera error: ${ex.localizedMessage}", Toast.LENGTH_LONG).show()
@@ -350,7 +349,7 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
         running = false
         handler.removeCallbacksAndMessages(null)
         analysis?.clearAnalyzer()
-        provider?.unbindAll()
+        analysis?.let { a -> runCatching { provider?.unbind(a) } }
         engine?.stop()
         engine = null
         if (::wm.isInitialized) {

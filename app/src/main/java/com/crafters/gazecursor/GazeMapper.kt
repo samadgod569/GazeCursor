@@ -48,8 +48,19 @@ class GazeMapper(
             x += p[i] * wx[i]
             y += p[i] * wy[i]
         }
-        return floatArrayOf(x.toFloat(), y.toFloat())
+        // Never let a bad extrapolation throw the cursor far off screen.
+        return floatArrayOf(x.toFloat().coerceIn(-0.25f, 1.25f), y.toFloat().coerceIn(-0.25f, 1.25f))
     }
+
+    /** Result of [fitRobust]. Errors are in pixels (leave-one-target-out). */
+    class FitResult(
+        val mapper: GazeMapper,
+        val model: String,
+        val cvErrPx: Float,
+        val trainErrPx: Float,
+        val targetErrPx: Map<Int, Float>,
+        val badTargets: List<Int>
+    )
 
     companion object {
         const val N_IN = 5
@@ -69,7 +80,23 @@ class GazeMapper(
             1.0, z[0], z[1], z[2], z[0] * z[1], z[0] * z[0], z[1] * z[1], z[3], z[4]
         )
 
-        fun fit(samples: List<CalSample>, lambda: Double = 0.05): GazeMapper? {
+        // phi order: 0:1  1:u  2:v  3:r  4:u*v  5:u^2  6:v^2  7:yaw  8:pitch
+        private val MASK_LINEAR = intArrayOf(0, 1, 2, 7, 8)
+        private val MASK_MID = intArrayOf(0, 1, 2, 4, 5, 6, 7, 8)
+        private val MASK_FULL = IntArray(N_PHI) { it }
+        private val MODELS = listOf("linear" to MASK_LINEAR, "curved" to MASK_MID, "full" to MASK_FULL)
+        private val LAMBDAS = doubleArrayOf(0.02, 0.1, 0.4)
+
+        /**
+         * Weighted ridge fit. [active] lists which phi terms the model may use (others get weight 0),
+         * [weights] gives one weight per sample (null = all 1).
+         */
+        fun fit(
+            samples: List<CalSample>,
+            lambda: Double = 0.05,
+            active: IntArray = MASK_FULL,
+            weights: DoubleArray? = null
+        ): GazeMapper? {
             val n = samples.size
             if (n < N_PHI * 2) return null
 
@@ -84,23 +111,116 @@ class GazeMapper(
             }
             for (k in 0 until N_IN) std[k] = max(sqrt(std[k] / n), STD_FLOOR[k])
 
-            val ata = Array(N_PHI) { DoubleArray(N_PHI) }
-            val atx = DoubleArray(N_PHI)
-            val aty = DoubleArray(N_PHI)
-            for (s in samples) {
-                val p = phi(standardize(s.features, mean, std))
-                for (i in 0 until N_PHI) {
-                    atx[i] += p[i] * s.tx
-                    aty[i] += p[i] * s.ty
-                    for (j in 0 until N_PHI) ata[i][j] += p[i] * p[j]
+            val k = active.size
+            val ata = Array(k) { DoubleArray(k) }
+            val atx = DoubleArray(k)
+            val aty = DoubleArray(k)
+            var wSum = 0.0
+            for ((si, s) in samples.withIndex()) {
+                val w = weights?.get(si) ?: 1.0
+                if (w <= 0.0) continue
+                wSum += w
+                val full = phi(standardize(s.features, mean, std))
+                for (i in 0 until k) {
+                    val pi = full[active[i]]
+                    atx[i] += w * pi * s.tx
+                    aty[i] += w * pi * s.ty
+                    for (j in 0 until k) ata[i][j] += w * pi * full[active[j]]
                 }
             }
+            if (wSum <= 0.0) return null
 
-            for (i in 1 until N_PHI) ata[i][i] += lambda * n
+            // Ridge on everything except the intercept (active[0] must be 0).
+            for (i in 1 until k) ata[i][i] += lambda * wSum
 
-            val wx = solve(ata, atx) ?: return null
-            val wy = solve(ata, aty) ?: return null
+            val rx = solve(ata, atx) ?: return null
+            val ry = solve(ata, aty) ?: return null
+            val wx = DoubleArray(N_PHI)
+            val wy = DoubleArray(N_PHI)
+            for (i in 0 until k) { wx[active[i]] = rx[i]; wy[active[i]] = ry[i] }
             return GazeMapper(mean, std, wx, wy)
+        }
+
+        private fun targetErrors(
+            samples: List<CalSample>, lambda: Double, active: IntArray, w: DoubleArray?, sw: Float, sh: Float
+        ): Map<Int, Float> {
+            val ids = samples.map { it.targetIndex }.distinct()
+            val out = HashMap<Int, Float>()
+            for (t in ids) {
+                val tr = ArrayList<CalSample>()
+                val trW = ArrayList<Double>()
+                val te = ArrayList<CalSample>()
+                for ((i, s) in samples.withIndex()) {
+                    if (s.targetIndex == t) te.add(s) else { tr.add(s); trW.add(w?.get(i) ?: 1.0) }
+                }
+                val m = fit(tr, lambda, active, trW.toDoubleArray()) ?: continue
+                var sum = 0.0
+                for (s in te) {
+                    val p = m.predict(s.features)
+                    sum += sqrt(((p[0] - s.tx) * sw).let { it * it } + ((p[1] - s.ty) * sh).let { it * it })
+                }
+                out[t] = (sum / te.size).toFloat()
+            }
+            return out
+        }
+
+        private fun medianOf(v: List<Float>): Float {
+            val s = v.sorted()
+            return if (s.isEmpty()) 0f else s[s.size / 2]
+        }
+
+        /**
+         * Calibration that tolerates a bad calibration:
+         *  1. tries linear / curved / full models and several ridge strengths, picking the one that
+         *     predicts held-out targets best (worst target ignored, so one bad point can't steer it);
+         *  2. down-weights targets the rest of the data disagrees with (Huber-style);
+         *  3. reports which targets look like the user was not really looking at the dot.
+         */
+        fun fitRobust(samples: List<CalSample>, screenW: Float, screenH: Float): FitResult? {
+            val ids = samples.map { it.targetIndex }.distinct()
+            if (ids.size < 5) {
+                val m = fit(samples) ?: return null
+                return FitResult(m, "full", 0f, trainingError(m, samples, screenW, screenH), emptyMap(), emptyList())
+            }
+            var bestScore = Float.MAX_VALUE
+            var bestName = "full"
+            var bestActive = MASK_FULL
+            var bestLambda = 0.05
+            var bestErrs: Map<Int, Float> = emptyMap()
+            for ((name, active) in MODELS) for (lam in LAMBDAS) {
+                val errs = targetErrors(samples, lam, active, null, screenW, screenH)
+                if (errs.size < 5) continue
+                val sorted = errs.values.sorted()
+                val kept = sorted.dropLast(1) // ignore the single worst target
+                val score = kept.sum() / kept.size
+                if (score < bestScore) {
+                    bestScore = score; bestName = name; bestActive = active
+                    bestLambda = lam; bestErrs = errs
+                }
+            }
+            if (bestErrs.isEmpty()) {
+                val m = fit(samples) ?: return null
+                return FitResult(m, "full", 0f, trainingError(m, samples, screenW, screenH), emptyMap(), emptyList())
+            }
+
+            val sorted = bestErrs.values.sorted()
+            val med = medianOf(sorted.take(maxOf(1, (sorted.size + 1) / 2)))
+            val scale = maxOf(med, 0.08f * screenW)
+            val tw = HashMap<Int, Double>()
+            for ((t, e) in bestErrs) {
+                tw[t] = if (e <= 2f * scale) 1.0 else maxOf((2f * scale / e).toDouble().let { it * it }, 0.05)
+            }
+            val weights = DoubleArray(samples.size) { tw[samples[it].targetIndex] ?: 1.0 }
+            val m = fit(samples, bestLambda, bestActive, weights) ?: return null
+
+            val badLimit = maxOf(2.5f * med, 0.15f * screenW)
+            val bad = bestErrs.entries.filter { it.value > badLimit }
+                .sortedByDescending { it.value }.take(2).map { it.key }
+
+            val cv = bestErrs.values.sum() / bestErrs.size
+            return FitResult(
+                m, bestName, cv, trainingError(m, samples, screenW, screenH), bestErrs, bad
+            )
         }
 
         fun crossValidate(samples: List<CalSample>, screenW: Float, screenH: Float): Float? {

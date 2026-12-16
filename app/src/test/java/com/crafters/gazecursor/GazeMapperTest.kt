@@ -57,4 +57,29 @@ class GazeMapperTest {
         assertNotNull(cv)
         assertTrue(cv!! >= 0f)
     }
+
+    @Test
+    fun robustFitFlagsAndSurvivesMislookedTarget() {
+        val rng = Random(11)
+        val good = samples(rng, 0.002f)
+        // The user stared at the wrong place for target 4 (centre): features belong to another point.
+        val wrong = truth(0.12f, 0.1f, 0f, 0f)
+        val bad = good.map {
+            if (it.targetIndex == 4) CalSample(
+                floatArrayOf(0.12f + rng.nextGaussian().toFloat() * 0.002f, 0.1f + rng.nextGaussian().toFloat() * 0.002f,
+                    0.6f, 0f, 0f), it.tx, it.ty, 4
+            ) else it
+        }
+        val res = GazeMapper.fitRobust(bad, 1080f, 2400f)
+        assertNotNull(res)
+        assertTrue("target 4 should be flagged, got ${res!!.badTargets}", 4 in res.badTargets)
+        assertTrue(wrong.size == 2)
+    }
+
+    @Test
+    fun robustFitOnCleanDataFlagsNothing() {
+        val res = GazeMapper.fitRobust(samples(Random(5), 0.002f), 1080f, 2400f)
+        assertNotNull(res)
+        assertTrue(res!!.badTargets.isEmpty())
+    }
 }

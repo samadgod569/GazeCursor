@@ -62,7 +62,10 @@ class CalibrationManager(private val prefs: SharedPreferences) {
     val isActive: Boolean get() = phase != Phase.IDLE
 
     private var phase = Phase.IDLE
-    private var pointIdx = 0
+    private var pointIdx = 0          // position in [queue]
+    private val queue = ArrayList<Int>() // target indices to collect, in order
+    private var repaired = false
+    private var repairedCount = 0
     private var phaseStartMs = 0L
     private var retries = 0
     private var viewW = 1f
@@ -80,6 +83,10 @@ class CalibrationManager(private val prefs: SharedPreferences) {
         viewH = max(viewHeight, 1).toFloat()
         pointIdx = 0
         retries = 0
+        repaired = false
+        repairedCount = 0
+        queue.clear()
+        for (i in TARGETS.indices) queue.add(i)
         allSamples.clear()
         refSize = 0f; refX = 0f; refY = 0f; refN = 0
         beginSettling(nowMs)
@@ -103,7 +110,11 @@ class CalibrationManager(private val prefs: SharedPreferences) {
         when (phase) {
             Phase.IDLE -> return
             Phase.SETTLING -> {
-                val hint = if (!faceFound) "Face not detected" else null
+                val hint = when {
+                    !faceFound -> "Face not detected"
+                    pointIdx >= TARGETS.size -> "Re-checking a dot that looked off \u2014 look right at its center"
+                    else -> null
+                }
                 listener?.onProgress(overall(0), 0f, true, hint)
                 if (nowMs - phaseStartMs >= SETTLE_MS) {
                     phase = Phase.COLLECTING
@@ -137,7 +148,7 @@ class CalibrationManager(private val prefs: SharedPreferences) {
     }
 
     private fun overall(collected: Int): Float =
-        ((pointIdx * SAMPLES_PER_POINT + collected) / (TARGETS.size * SAMPLES_PER_POINT).toFloat())
+        ((pointIdx * SAMPLES_PER_POINT + collected) / (queue.size * SAMPLES_PER_POINT).toFloat())
             .coerceIn(0f, 1f)
 
     private fun beginSettling(nowMs: Long) {
@@ -145,8 +156,8 @@ class CalibrationManager(private val prefs: SharedPreferences) {
         phaseStartMs = nowMs
         window.clear()
         pointSamples.clear()
-        val t = TARGETS[pointIdx]
-        listener?.onTarget(pointIdx, TARGETS.size, t[0], t[1])
+        val t = TARGETS[queue[pointIdx]]
+        listener?.onTarget(pointIdx, queue.size, t[0], t[1])
     }
 
     private fun retryPoint(nowMs: Long) {
@@ -164,10 +175,11 @@ class CalibrationManager(private val prefs: SharedPreferences) {
     }
 
     private fun finishPoint(nowMs: Long) {
-        val t = TARGETS[pointIdx]
+        val ti = queue[pointIdx]
+        val t = TARGETS[ti]
         val kept = rejectOutliers(pointSamples)
         for (s in kept) {
-            allSamples.add(CalSample(s.toVector(), t[0], t[1], pointIdx))
+            allSamples.add(CalSample(s.toVector(), t[0], t[1], ti))
             refSize += s.faceSize
             refX += s.noseX
             refY += s.noseY
@@ -175,28 +187,54 @@ class CalibrationManager(private val prefs: SharedPreferences) {
         }
         pointIdx++
         retries = 0
-        if (pointIdx >= TARGETS.size) finish() else beginSettling(nowMs)
+        if (pointIdx >= queue.size) finish(nowMs) else beginSettling(nowMs)
     }
 
-    private fun finish() {
-        val samples = ArrayList(allSamples)
+    private fun finish(nowMs: Long) {
         val ref = if (refN > 0) floatArrayOf(refSize / refN, refX / refN, refY / refN) else null
-        cancel()
-        val m = GazeMapper.fit(samples)
-        if (m == null) {
+        val res = GazeMapper.fitRobust(allSamples, viewW, viewH)
+        if (res == null) {
+            cancel()
             listener?.onFinished(false, "Calibration failed: not enough usable data. Please retry.")
             return
         }
-        val cv = GazeMapper.crossValidate(samples, viewW, viewH)
-        val train = GazeMapper.trainingError(m, samples, viewW, viewH)
-        mapper = m
+
+        // Some dots look like the user was not really looking at them: re-collect just those, once.
+        if (!repaired && res.badTargets.isNotEmpty()) {
+            repaired = true
+            repairedCount = res.badTargets.size
+            val bad = res.badTargets
+            allSamples.removeAll { it.targetIndex in bad }
+            queue.addAll(bad)
+            retries = 0
+            beginSettling(nowMs)
+            return
+        }
+
+        cancel()
+        mapper = res.mapper
         headRef = ref
-        lastErrorPx = cv ?: train
-        save(m, lastErrorPx, ref)
-        val msg = "Calibrated. Fit error ≈ ${train.toInt()} px on the targets" +
-            (if (cv != null) ", ≈ ${cv.toInt()} px leave-one-point-out (pessimistic)." else ".") +
-            " Real-world accuracy depends on lighting and keeping your head steady."
-        listener?.onFinished(true, msg)
+        lastErrorPx = res.cvErrPx
+        save(res.mapper, lastErrorPx, ref)
+
+        val tolerable = 0.18f * minOf(viewW, viewH)
+        val quality = when {
+            res.cvErrPx <= tolerable * 0.6f -> "Good"
+            res.cvErrPx <= tolerable -> "OK"
+            else -> "Rough"
+        }
+        val msg = StringBuilder("Calibrated ($quality). ")
+        msg.append("Fit error \u2248 ${res.trainErrPx.toInt()} px on the targets, ")
+        msg.append("\u2248 ${res.cvErrPx.toInt()} px on held-out points. ")
+        msg.append("Model: ${res.model}. ")
+        if (repairedCount > 0) msg.append("Re-checked $repairedCount dot(s) that looked off. ")
+        if (res.badTargets.isNotEmpty()) {
+            msg.append("Some dots still disagree with the rest and were down-weighted; ")
+            msg.append("for best accuracy recalibrate with a steady head and good light.")
+        } else if (quality == "Rough") {
+            msg.append("Accuracy is limited by lighting or head movement; try again facing a light source.")
+        }
+        listener?.onFinished(true, msg.toString().trim())
     }
 
     private fun isStable(): Boolean =

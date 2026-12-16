@@ -51,6 +51,7 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var imageAnalysis: ImageAnalysis? = null
+    private var previewUseCase: Preview? = null
     private var engine: EyeTrackingEngine? = null
 
     private var trackingRequested = false
@@ -356,8 +357,8 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
                     .build()
                     .also { it.setAnalyzer(e.analysisExecutor, e.analyzer) }
                 imageAnalysis = analysis
+                previewUseCase = preview
 
-                provider.unbindAll()
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, preview, analysis)
 
                 binding.previewView.visibility = View.VISIBLE
@@ -382,8 +383,12 @@ class MainActivity : AppCompatActivity(), EyeTrackingEngine.Listener, Calibratio
         calibration.cancel()
         endCalibrationUi()
         imageAnalysis?.clearAnalyzer()
+        // ProcessCameraProvider is shared by the whole process (GazeService uses it too),
+        // so only unbind this activity's own use cases, never unbindAll().
+        val own = listOfNotNull(previewUseCase, imageAnalysis).toTypedArray()
+        if (own.isNotEmpty()) runCatching { cameraProvider?.unbind(*own) }
         imageAnalysis = null
-        cameraProvider?.unbindAll()
+        previewUseCase = null
         engine?.stop()
         engine = null
         engineReady = false
