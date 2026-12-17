@@ -25,6 +25,7 @@ class GazeAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         instance = null
+        scanThread.quitSafely()
         super.onDestroy()
     }
 
@@ -41,21 +42,29 @@ class GazeAccessibilityService : AccessibilityService() {
         dispatch(GestureDescription.StrokeDescription(p, 0, ms))
     }
 
-    private var cache = emptyList<Rect>()
+    @Volatile private var cache = emptyList<Rect>()
     private var cacheAt = 0L
+    private val scanThread = android.os.HandlerThread("GazeScan").apply { start() }
+    private val scanHandler = android.os.Handler(scanThread.looper)
+    private val scanning = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    /** Bounds of clickable on-screen elements (cached ~300 ms). */
+    /** Bounds of clickable on-screen elements. Returns the last scan instantly; rescans (~300 ms) off the main thread. */
     fun clickableTargets(): List<Rect> {
         val now = android.os.SystemClock.uptimeMillis()
-        if (now - cacheAt < 300) return cache
-        cacheAt = now
-        val out = ArrayList<Rect>()
-        val root = rootInActiveWindow
-        if (root != null) {
-            collect(root, out)
+        if (now - cacheAt >= 300 && scanning.compareAndSet(false, true)) {
+            cacheAt = now
+            scanHandler.post {
+                try {
+                    val out = ArrayList<Rect>()
+                    rootInActiveWindow?.let { collect(it, out) }
+                    cache = out
+                } catch (_: Exception) {
+                } finally {
+                    scanning.set(false)
+                }
+            }
         }
-        cache = out
-        return out
+        return cache
     }
 
     private fun collect(n: AccessibilityNodeInfo, out: MutableList<Rect>) {

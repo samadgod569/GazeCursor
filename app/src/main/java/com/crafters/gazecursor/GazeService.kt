@@ -59,6 +59,7 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
         private const val SNAP_RELEASE_DP = 64f
         private const val DWELL_RADIUS_DP = 40f
         private const val LOST_GRACE_MS = 250L
+        private const val ZONE_HOLD_MS = 450L
         private const val BLINK_MIN_MS = 230L
         private const val BLINK_MAX_MS = 900L
         private const val GREEN = 0xFF4ADE80.toInt()
@@ -155,9 +156,11 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
     }
 
     private fun overlayParams(w: Int, h: Int, touchable: Boolean): WindowManager.LayoutParams {
+        // Overlay windows are software-rendered unless this flag is set: that was the main cause of lag.
         var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
         if (!touchable) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         return WindowManager.LayoutParams(
             w, h, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, flags, PixelFormat.TRANSLUCENT
@@ -479,6 +482,16 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
     // ---- System-bar zones: apps can't tap the nav bar / status bar, so the screen edges act as buttons.
     private class Zone(val action: Int, val label: String, val rect: RectF)
 
+    private var zoneKey = 0
+    private var zoneSince = 0L
+
+    /** Edge zones pull the cursor only after the gaze has rested in them, so passing by the top/bottom doesn't stick. */
+    private fun zoneHeld(z: Zone?, now: Long): Zone? {
+        val key = z?.action ?: 0
+        if (key != zoneKey) { zoneKey = key; zoneSince = now }
+        return if (z != null && now - zoneSince >= ZONE_HOLD_MS) z else null
+    }
+
     private fun zoneAt(x: Float, y: Float): Zone? {
         val w = cursor.width.toFloat()
         val h = cursor.height.toFloat()
@@ -491,14 +504,14 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
                 else -> Zone(AccessibilityService.GLOBAL_ACTION_RECENTS, "▣ Recents", RectF(2 * third, h * 0.93f, w, h))
             }
         }
-        if (y < h * 0.04f) return Zone(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS, "Notifications", RectF(0f, 0f, w, h * 0.04f))
+        if (y < h * 0.025f) return Zone(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS, "Notifications", RectF(0f, 0f, w, h * 0.025f))
         return null
     }
 
     /** Continuous magnet: cursor sticks to the target under gaze and shows a highlight box around it. */
     private fun updateSnap() {
         if (!cursor.hasCursor || cursor.trackingLost || paused) { clearSnap(); return }
-        zoneAt(cursor.cursorX, cursor.cursorY)?.let { z ->
+        zoneHeld(zoneAt(cursor.cursorX, cursor.cursorY), SystemClock.uptimeMillis())?.let { z ->
             lockedRect = null
             cursor.snapX = z.rect.centerX(); cursor.snapY = z.rect.centerY()
             cursor.snapRect = z.rect; cursor.snapLabel = z.label

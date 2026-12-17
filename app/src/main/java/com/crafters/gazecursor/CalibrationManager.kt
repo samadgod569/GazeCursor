@@ -26,9 +26,13 @@ class CalibrationManager(private val prefs: SharedPreferences) {
             val col = if (row % 2 == 0) i % 4 else 3 - i % 4
             floatArrayOf(GX[col], GY[row])
         }
-        /** Gaze->screen gain that makes the calibrated dot range (not the dots' margin) span the whole screen. */
-        val GAIN_X: Float = 1f / (TARGETS.maxOf { it[0] } - TARGETS.minOf { it[0] })
-        val GAIN_Y: Float = 1f / (TARGETS.maxOf { it[1] } - TARGETS.minOf { it[1] })
+        /**
+         * The mapper is trained on the real dot positions, so its output is ALREADY in screen fractions.
+         * Any extra gain would push the cursor past the dot you are looking at (an old 1/0.76 "stretch"
+         * put the corner dots at the screen edge and the 4 inner dots ~4-12% of the screen off). Keep at 1.
+         */
+        const val GAIN_X: Float = 1f
+        const val GAIN_Y: Float = 1f
         private const val SETTLE_MS = 1500L
         private const val SAMPLES_PER_POINT = 30
         private const val MIN_SAMPLES = 15

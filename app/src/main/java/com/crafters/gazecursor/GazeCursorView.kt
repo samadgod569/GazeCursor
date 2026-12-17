@@ -134,7 +134,7 @@ class GazeCursorView @JvmOverloads constructor(
         if (width == 0 || height == 0) return
         val w = width.toFloat()
         val h = height.toFloat()
-        // GAIN_X/Y stretch the calibrated dot range (12%..88%) to the full screen edge to edge.
+        // GAIN is 1: the mapper already outputs true screen fractions (edges beyond the dots are extrapolated).
         val sx = ((0.5f + (nx - 0.5f) * sensitivity * CalibrationManager.GAIN_X + driftX) * w).coerceIn(0f, w)
         val sy = ((0.5f + (ny - 0.5f) * sensitivity * CalibrationManager.GAIN_Y + driftY) * h).coerceIn(0f, h)
         // Median of the last 5 samples kills sudden spikes/jumps, then a light average removes shake.
@@ -155,7 +155,8 @@ class GazeCursorView @JvmOverloads constructor(
             val ddx = tx - cx
             val ddy = ty - cy
             val d = hypot(ddx, ddy)
-            val dead = (4 + smoothing * 10) * dp
+            // Small dead zone only: a big one makes the cursor permanently stop short of where you look.
+            val dead = (1 + smoothing * 3) * dp
             if (d > dead) {
                 val k = (d - dead) / d
                 cx += ddx * k
