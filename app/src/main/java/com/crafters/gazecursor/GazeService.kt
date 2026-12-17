@@ -49,14 +49,14 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
         private const val CHANNEL = "gaze"
         private const val NOTIF_ID = 1
         private const val DWELL_MS = 900L
-        private const val SNAP_DP = 64f
+        private const val SNAP_DP = 44f
         private const val DRIFT_RATE = 0.2f
         private const val DRIFT_LIMIT = 0.1f
-        private const val RECAL_LIMIT = 0.25f
+        private const val RECAL_LIMIT = 0.15f
         private const val ZOOM_RADIUS_DP = 90f
         private const val ZOOM_SCALE = 3f
         private const val ZOOM_TIMEOUT_MS = 6000L
-        private const val SNAP_RELEASE_DP = 96f
+        private const val SNAP_RELEASE_DP = 64f
         private const val DWELL_RADIUS_DP = 40f
         private const val LOST_GRACE_MS = 250L
         private const val BLINK_MIN_MS = 230L
@@ -90,7 +90,7 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
     private var cooldownUntil = 0L
 
     private var blinkEnabled = true
-    private var dwellEnabled = false
+    private val dwellEnabled = false // dwell click removed: blink only
     private var closedSince = 0L
     private class Pos(val t: Long, val x: Float, val y: Float)
     private val history = ArrayDeque<Pos>()
@@ -116,13 +116,14 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
         }
 
         blinkEnabled = prefs.getBoolean("click_blink", true)
-        dwellEnabled = prefs.getBoolean("click_dwell_v2", false)
         zoomEnabled = prefs.getBoolean("double_dwell", false)
+        snapEnabled = prefs.getBoolean("snap_enabled", true)
         startAsForeground()
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        addCursorOverlay(prefs.getInt("sensitivity_progress", 50), prefs.getInt("smoothing_progress", 70))
-        cursor.driftX = prefs.getFloat("drift_x", 0f)
-        cursor.driftY = prefs.getFloat("drift_y", 0f)
+        addCursorOverlay(prefs.getInt("sensitivity_progress", 50), prefs.getInt("smoothing_progress", 85))
+        cursor.driftX = 0f
+        cursor.driftY = 0f
+        prefs.edit().remove("drift_x").remove("drift_y").apply()
         addControlBar()
         running = true
 
@@ -214,11 +215,12 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
             it.alpha = if (blinkEnabled) 1f else 0.35f
             prefs.edit().putBoolean("click_blink", blinkEnabled).apply()
         }.alpha = if (blinkEnabled) 1f else 0.35f
-        btn("⏱") {
-            dwellEnabled = !dwellEnabled
-            it.alpha = if (dwellEnabled) 1f else 0.35f
-            prefs.edit().putBoolean("click_dwell_v2", dwellEnabled).apply()
-        }.alpha = if (dwellEnabled) 1f else 0.35f
+        btn("🧲") {
+            snapEnabled = !snapEnabled
+            it.alpha = if (snapEnabled) 1f else 0.35f
+            prefs.edit().putBoolean("snap_enabled", snapEnabled).apply()
+            if (!snapEnabled) clearSnap()
+        }.alpha = if (snapEnabled) 1f else 0.35f
         btn("🔍") {
             zoomEnabled = !zoomEnabled
             it.alpha = if (zoomEnabled) 1f else 0.35f
@@ -304,7 +306,7 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
             history.addLast(Pos(now, cursor.cursorX, cursor.cursorY))
             while (history.isNotEmpty() && now - history.first().t > 1000) history.removeFirst()
         }
-        if (recalState != 0) updateRecal(now) else if (zoomRects != null) { if (closedSince == 0L) updateZoom(now) } else if (dwellEnabled && closedSince == 0L) updateDwell(now) else if (closedSince == 0L) cursor.dwellProgress = 0f
+        if (recalState != 0) updateRecal(now) else if (zoomRects != null) { if (closedSince == 0L) updateZoom(now) } else if (closedSince == 0L) { cursor.dwellProgress = 0f; updateSnap() }
     }
 
     /** Long deliberate blink (0.6s+) = tap where you were looking just before closing your eyes. */
@@ -336,7 +338,15 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
                 val stable = history.lastOrNull { it.t <= start - 100 }
                 var x = stable?.x ?: cursor.cursorX
                 var y = stable?.y ?: cursor.cursorY
-                snap(x, y)?.let { x = it.first; y = it.second }
+                zoneAt(x, y)?.let { z ->
+                    GazeAccessibilityService.instance?.global(z.action)
+                    cooldownUntil = now + 800
+                    return
+                }
+                if (zoomEnabled && enterZoom(x, y, now)) return
+                if (snapEnabled) lockedRect?.let { x = it.exactCenterX(); y = it.exactCenterY() }
+                val rawX = x; val rawY = y
+                if (!(snapEnabled && lockedRect != null)) snap(x, y)?.let { x = it.first; y = it.second }
                 GazeAccessibilityService.instance?.tap(x, y)
                 cooldownUntil = now + 600
                 dwellStart = 0L
@@ -344,10 +354,11 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
         }
     }
 
-    // ---- Two-stage zoom: when a dwell is ambiguous (2+ targets nearby) show them enlarged and dwell again.
+    // ---- Two-stage zoom: when a blink is ambiguous (2+ targets nearby) show them enlarged and blink again on the one you want.
     private var zoomRects: List<android.graphics.Rect>? = null
     private var zoomBoxes: List<RectF>? = null
     private var zoomEnabled = false
+    private var snapEnabled = true
     private var zoomStartAt = 0L
     private var zoomGaze: Pair<Float, Float>? = null
 
@@ -391,6 +402,7 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
     private fun exitZoom(now: Long) {
         zoomRects = null; zoomBoxes = null
         cursor.zoomBoxes = null; cursor.zoomSel = -1
+        clearSnap()
         cursor.dwellProgress = 0f
         dwellStart = 0L
         cooldownUntil = now + 800
@@ -400,28 +412,15 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
         if (!cursor.hasCursor || paused || cursor.trackingLost || now - zoomStartAt > ZOOM_TIMEOUT_MS) {
             exitZoom(now); return
         }
+        // Selection is by blink only; here we just highlight the box under gaze.
         val idx = zoomIdxAt(cursor.cursorX, cursor.cursorY)
-        if (idx != cursor.zoomSel) {
-            cursor.zoomSel = idx
-            dwellStart = now
-            cursor.dwellProgress = 0f
-            cursor.invalidate()
-            return
-        }
-        if (idx < 0 || now < cooldownUntil) { cursor.dwellProgress = 0f; return }
-        val prog = ((now - dwellStart) / DWELL_MS.toFloat()).coerceIn(0f, 1f)
-        cursor.dwellProgress = prog
-        if (prog >= 1f) pickZoom(idx, now)
+        if (idx != cursor.zoomSel) { cursor.zoomSel = idx; cursor.invalidate() }
     }
 
     private fun pickZoom(idx: Int, now: Long) {
         val r = zoomRects?.getOrNull(idx)
         exitZoom(now)
         if (r != null) {
-            zoomGaze?.let {
-                cursor.nudgeDrift(it.first, it.second, r.exactCenterX(), r.exactCenterY(), DRIFT_RATE, DRIFT_LIMIT)
-                saveDrift()
-            }
             GazeAccessibilityService.instance?.tap(r.exactCenterX(), r.exactCenterY())
         }
     }
@@ -470,6 +469,47 @@ class GazeService : LifecycleService(), EyeTrackingEngine.Listener {
             dwellStart = 0L
             saveDrift()
         }
+    }
+
+    private fun clearSnap() {
+        lockedRect = null
+        cursor.snapX = null; cursor.snapY = null; cursor.snapRect = null; cursor.snapLabel = null
+    }
+
+    // ---- System-bar zones: apps can't tap the nav bar / status bar, so the screen edges act as buttons.
+    private class Zone(val action: Int, val label: String, val rect: RectF)
+
+    private fun zoneAt(x: Float, y: Float): Zone? {
+        val w = cursor.width.toFloat()
+        val h = cursor.height.toFloat()
+        if (w == 0f || h == 0f) return null
+        if (y > h * 0.93f) {
+            val third = w / 3f
+            return when {
+                x < third -> Zone(AccessibilityService.GLOBAL_ACTION_BACK, "◀ Back", RectF(0f, h * 0.93f, third, h))
+                x < 2 * third -> Zone(AccessibilityService.GLOBAL_ACTION_HOME, "⌂ Home", RectF(third, h * 0.93f, 2 * third, h))
+                else -> Zone(AccessibilityService.GLOBAL_ACTION_RECENTS, "▣ Recents", RectF(2 * third, h * 0.93f, w, h))
+            }
+        }
+        if (y < h * 0.04f) return Zone(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS, "Notifications", RectF(0f, 0f, w, h * 0.04f))
+        return null
+    }
+
+    /** Continuous magnet: cursor sticks to the target under gaze and shows a highlight box around it. */
+    private fun updateSnap() {
+        if (!cursor.hasCursor || cursor.trackingLost || paused) { clearSnap(); return }
+        zoneAt(cursor.cursorX, cursor.cursorY)?.let { z ->
+            lockedRect = null
+            cursor.snapX = z.rect.centerX(); cursor.snapY = z.rect.centerY()
+            cursor.snapRect = z.rect; cursor.snapLabel = z.label
+            return
+        }
+        cursor.snapLabel = null
+        if (!snapEnabled) { clearSnap(); return }
+        val s = snap(cursor.cursorX, cursor.cursorY)
+        if (s == null) { clearSnap(); return }
+        cursor.snapX = s.first; cursor.snapY = s.second
+        lockedRect?.let { cursor.snapRect = RectF(it) }
     }
 
     private var lockedRect: android.graphics.Rect? = null

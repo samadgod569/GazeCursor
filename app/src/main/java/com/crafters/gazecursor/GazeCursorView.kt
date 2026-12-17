@@ -29,6 +29,19 @@ class GazeCursorView @JvmOverloads constructor(
     }
 
     /** When set, the cursor is drawn locked on this snapped target point. */
+    var snapLabel: String? = null
+    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFFFFFF.toInt(); textAlign = Paint.Align.CENTER; textSize = 13 * resources.displayMetrics.scaledDensity
+        isFakeBoldText = true
+    }
+    var snapRect: RectF? = null
+        set(v) { field = v; invalidate() }
+    private var drawX = Float.NaN
+    private var drawY = Float.NaN
+    private val snapPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 3 * resources.displayMetrics.density; color = 0xFF22D3EE.toInt()
+    }
+    private val snapFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x3322D3EE }
     var snapX: Float? = null
     var snapY: Float? = null
     /** Zoom picker: enlarged candidate boxes (screen coords) and the one under gaze (-1 = none). */
@@ -40,6 +53,19 @@ class GazeCursorView @JvmOverloads constructor(
     private val boxSelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF0E7490.toInt() }
     private val boxStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeWidth = 2 * resources.displayMetrics.density; color = 0xFFFFFFFF.toInt()
+    }
+
+    // Arrow pointer in dp units, tip at (0,0).
+    private val pointerPath = android.graphics.Path().apply {
+        moveTo(0f, 0f); lineTo(0f, 17f); lineTo(4.2f, 13.2f); lineTo(7f, 19.5f)
+        lineTo(9.8f, 18.3f); lineTo(7f, 12f); lineTo(12.5f, 12f); close()
+    }
+    private val pointerFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0xFFFFFFFF.toInt() }
+    private val pointerStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 1.4f; strokeJoin = Paint.Join.ROUND; color = 0xFF111827.toInt()
+    }
+    private val pointerShadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 3.6f; strokeJoin = Paint.Join.ROUND; color = 0x55000000
     }
 
     val cursorX get() = cx
@@ -111,9 +137,16 @@ class GazeCursorView @JvmOverloads constructor(
         // GAIN_X/Y stretch the calibrated dot range (12%..88%) to the full screen edge to edge.
         val sx = ((0.5f + (nx - 0.5f) * sensitivity * CalibrationManager.GAIN_X + driftX) * w).coerceIn(0f, w)
         val sy = ((0.5f + (ny - 0.5f) * sensitivity * CalibrationManager.GAIN_Y + driftY) * h).coerceIn(0f, h)
+        // Median of the last 5 samples kills sudden spikes/jumps, then a light average removes shake.
+        medX.addLast(sx); medY.addLast(sy)
+        if (medX.size > 5) { medX.removeFirst(); medY.removeFirst() }
+        val mx = medX.sorted()[medX.size / 2]
+        val my = medY.sorted()[medY.size / 2]
+        avgX = if (avgX.isNaN()) mx else avgX + (mx - avgX) * 0.5f
+        avgY = if (avgY.isNaN()) my else avgY + (my - avgY) * 0.5f
         val t = timeMs / 1000.0
-        val tx = (fx.filter((sx / h).toDouble(), t) * h).toFloat()
-        val ty = (fy.filter((sy / h).toDouble(), t) * h).toFloat()
+        val tx = (fx.filter((avgX / h).toDouble(), t) * h).toFloat()
+        val ty = (fy.filter((avgY / h).toDouble(), t) * h).toFloat()
         if (!hasPosition) {
             cx = tx
             cy = ty
@@ -122,7 +155,7 @@ class GazeCursorView @JvmOverloads constructor(
             val ddx = tx - cx
             val ddy = ty - cy
             val d = hypot(ddx, ddy)
-            val dead = smoothing * 10 * dp
+            val dead = (4 + smoothing * 10) * dp
             if (d > dead) {
                 val k = (d - dead) / d
                 cx += ddx * k
@@ -134,7 +167,13 @@ class GazeCursorView @JvmOverloads constructor(
         invalidate()
     }
 
+    private val medX = ArrayDeque<Float>()
+    private val medY = ArrayDeque<Float>()
+    private var avgX = Float.NaN
+    private var avgY = Float.NaN
+
     fun hideCursor() {
+        medX.clear(); medY.clear(); avgX = Float.NaN; avgY = Float.NaN
         hasPosition = false
         fx.reset()
         fy.reset()
@@ -142,8 +181,19 @@ class GazeCursorView @JvmOverloads constructor(
     }
 
     override fun onDraw(canvas: Canvas) {
-        val cx = snapX ?: this.cx
-        val cy = snapY ?: this.cy
+        val tgtX = snapX ?: this.cx
+        val tgtY = snapY ?: this.cy
+        if (drawX.isNaN()) { drawX = tgtX; drawY = tgtY }
+        drawX += (tgtX - drawX) * 0.4f
+        drawY += (tgtY - drawY) * 0.4f
+        if (hypot(tgtX - drawX, tgtY - drawY) > 1f) postInvalidateOnAnimation() else { drawX = tgtX; drawY = tgtY }
+        val cx = drawX
+        val cy = drawY
+        snapRect?.let {
+            canvas.drawRoundRect(it, 10 * dp, 10 * dp, snapFill)
+            canvas.drawRoundRect(it, 10 * dp, 10 * dp, snapPaint)
+            snapLabel?.let { l -> canvas.drawText(l, it.centerX(), it.centerY() + labelPaint.textSize / 3f, labelPaint) }
+        }
         if (recalTarget) {
             canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), dimPaint)
             canvas.drawCircle(width / 2f, height / 2f, 22 * dp, boxStroke)
@@ -158,14 +208,23 @@ class GazeCursorView @JvmOverloads constructor(
         }
         if (hasPosition) {
             if (trackingLost) {
-                canvas.drawCircle(cx, cy, 16 * dp, ringPaint)
+                canvas.drawCircle(cx, cy, 10 * dp, ringPaint)
             } else {
-                canvas.drawCircle(cx, cy, 26 * dp, haloPaint)
-                canvas.drawCircle(cx, cy, 10 * dp, if (paused) ringPaint else dotPaint)
                 if (dwellProgress > 0f) {
-                    rect.set(cx - 26 * dp, cy - 26 * dp, cx + 26 * dp, cy + 26 * dp)
+                    // blink progress ring, small, centered on the pointer tip
+                    arcPaint.strokeWidth = 3 * dp
+                    rect.set(cx - 14 * dp, cy - 14 * dp, cx + 14 * dp, cy + 14 * dp)
                     canvas.drawArc(rect, -90f, 360f * dwellProgress, false, arcPaint)
                 }
+                // small arrow pointer, tip exactly at the gaze point
+                canvas.save()
+                canvas.translate(cx, cy)
+                canvas.scale(dp, dp)
+                canvas.drawPath(pointerPath, pointerShadow)
+                pointerFill.color = if (paused) 0xFF9CA3AF.toInt() else 0xFFFFFFFF.toInt()
+                canvas.drawPath(pointerPath, pointerFill)
+                canvas.drawPath(pointerPath, pointerStroke)
+                canvas.restore()
             }
         }
         if (trackingLost) {
